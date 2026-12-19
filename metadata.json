@@ -1,0 +1,6 @@
+{
+  "name": "StudAstra AI teacher",
+  "description": "Your personal AI teacher that turns YouTube lectures, URLs, notes, and topics into detailed structured notes, interactive whiteboard lessons, live voice tutoring, flashcards, and adaptive quizzes.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
