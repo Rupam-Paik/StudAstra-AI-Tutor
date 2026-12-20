@@ -91,6 +91,7 @@ export interface Lesson {
   createdAt: number;
   updatedAt: number;
   bookmarked?: boolean;
+  isDoubtBatch?: boolean;
 }
 
 export interface UploadedFilePayload {

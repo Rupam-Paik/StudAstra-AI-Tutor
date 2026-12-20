@@ -64,7 +64,12 @@ export class Pcm24kPlayer {
   private ensureContext(): AudioContext {
     if (!this.ctx || this.ctx.state === 'closed') {
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      this.ctx = new AudioCtx({ sampleRate: 24000 });
+      try {
+        this.ctx = new AudioCtx({ sampleRate: 24000 });
+      } catch {
+        // Fallback for browsers/headsets that reject fixed 24kHz AudioContext
+        this.ctx = new AudioCtx();
+      }
       this.analyser = this.ctx.createAnalyser();
       this.analyser.fftSize = 256;
       this.analyser.connect(this.ctx.destination);
@@ -73,6 +78,17 @@ export class Pcm24kPlayer {
       this.ctx.resume().catch(() => {});
     }
     return this.ctx;
+  }
+
+  public unlock(): void {
+    try {
+      const ctx = this.ensureContext();
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+    } catch {
+      // Ignore unlock failures on restricted devices
+    }
   }
 
   public enqueueBase64Pcm(base64: string): void {

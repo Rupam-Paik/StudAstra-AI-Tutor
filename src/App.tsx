@@ -28,12 +28,13 @@ import {
 import { speakWithBrowserFallback, stopBrowserSpeech } from './utils/voice';
 import LessonStudio from './components/LessonStudio';
 import BookClassesView from './components/BookClassesView';
+import DoubtSolverView from './components/DoubtSolverView';
 import LiveClassroom from './components/LiveClassroom';
 import NotesView from './components/NotesView';
 import PracticeView from './components/PracticeView';
 import LibraryView from './components/LibraryView';
 
-type ActiveView = 'studio' | 'books' | 'classroom' | 'notes' | 'practice' | 'library';
+type ActiveView = 'studio' | 'books' | 'doubts' | 'classroom' | 'notes' | 'practice' | 'library';
 
 async function parseJsonResponse<T extends { error?: string }>(
   res: Response,
@@ -614,10 +615,32 @@ export default function App() {
     setActiveView(tab);
   };
 
+  const handleStartDoubtClass = useCallback(
+    (doubtLesson: Lesson) => {
+      stopSpeaking();
+      setActiveStrictSession(null);
+      setActiveParentMode(null);
+      setTransientLesson(null);
+      setLessons((prev) => {
+        const exists = prev.some((l) => l.id === doubtLesson.id);
+        return exists ? prev : [doubtLesson, ...prev];
+      });
+      setActiveLessonId(doubtLesson.id);
+      setActiveView('classroom');
+      showToast(
+        doubtLesson.language === 'bn'
+          ? `${doubtLesson.steps.length}টি ডাউট প্রস্তুত! Start Live Class চাপো।`
+          : `${doubtLesson.steps.length} doubts ready! Tap Start Live Class.`,
+      );
+    },
+    [showToast, stopSpeaking],
+  );
+
   const classroomLesson = transientLesson ?? activeLesson;
 
   const navItems: Array<{ id: ActiveView; label: string; disabled?: boolean }> = [
     { id: 'books', label: 'Books' },
+    { id: 'doubts', label: 'Doubts' },
     { id: 'classroom', label: 'Classroom', disabled: !classroomLesson },
     { id: 'notes', label: 'Notes', disabled: !activeLesson },
     { id: 'practice', label: 'Practice', disabled: !activeLesson },
@@ -747,6 +770,25 @@ export default function App() {
             onToggleProblemDone={handleToggleProblemDone}
             onDeleteHomework={handleDeleteHomework}
             onSolveProblemWithTutor={handleSolveProblemWithTutor}
+          />
+        )}
+
+        {activeView === 'doubts' && (
+          <DoubtSolverView
+            defaultLanguage={settings.defaultLanguage}
+            pastDoubtLessons={lessons.filter((l) => l.isDoubtBatch)}
+            onStartDoubtClass={handleStartDoubtClass}
+            onDeleteLesson={(lessonId) => {
+              setLessons((prev) => prev.filter((l) => l.id !== lessonId));
+              if (activeLessonId === lessonId) {
+                setActiveLessonId(null);
+              }
+              showToast(
+                settings.defaultLanguage === 'bn'
+                  ? 'ডাউট ক্লাসটি মুছে ফেলা হয়েছে।'
+                  : 'Doubt class deleted.',
+              );
+            }}
           />
         )}
 

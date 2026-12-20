@@ -159,7 +159,16 @@ export default function BookClassesView({
         }),
       });
       const text = await res.text();
-      const data = JSON.parse(text) as { subtopics?: BookSubtopic[]; error?: string };
+      let data: { subtopics?: BookSubtopic[]; error?: string } = {};
+      try {
+        data = JSON.parse(text) as { subtopics?: BookSubtopic[]; error?: string };
+      } catch {
+        throw new Error(
+          isBn
+            ? 'সার্ভার থেকে উত্তর আসতে দেরি হয়েছে। আবার চেষ্টা করো।'
+            : 'Server returned an unexpected response. Please try again.',
+        );
+      }
       if (!res.ok || !data.subtopics?.length) {
         throw new Error(data.error || 'Could not load chapter subtopics.');
       }

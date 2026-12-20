@@ -1092,8 +1092,8 @@ export default function TeacherSmartboard({
               ? `হাতের লেখা: ${handwritingProfile.name} (${handwritingProfile.bengaliFont} / ${handwritingProfile.englishFont})`
               : `Handwriting: ${handwritingProfile.name}`
             : isBengali
-            ? 'উপরের "হাতের লেখা" বাটনে তোমার খাতার ছবি আপলোড করলে AI সেই স্টাইলেই লিখবে!'
-            : 'Click "Handwriting" above to upload your photo and match your writing style!'}
+            ? 'মাউস দিয়ে লেখার দরকার নেই — কাগজে কলম দিয়ে লিখে ছবি তুলে "হাতের লেখা" বাটনে আপলোড করো!'
+            : 'No mouse drawing needed — snap a photo of pen-on-paper writing in "Handwriting" above!'}
         </span>
         {tool !== 'pointer' && (
           <span className="font-medium text-blue-600 dark:text-blue-400">

@@ -81,6 +81,10 @@ export default function LiveClassroom({
   const [audioLevel, setAudioLevel] = useState(0);
   const [micLevelUi, setMicLevelUi] = useState(0);
   const [micSuspended, setMicSuspended] = useState(false);
+  const [micUnavailable, setMicUnavailable] = useState(false);
+  const [teachingPace, setTeachingPace] = useState<'slow' | 'normal'>('slow');
+  const [micMode, setMicMode] = useState<'auto' | 'hold'>('auto');
+  const [isHoldingTalk, setIsHoldingTalk] = useState(false);
   const [activeSubtab, setActiveSubtab] = useState<'board' | 'concepts' | 'outline' | 'transcript' | 'video' | 'pdf'>('board');
   const [vivaUnlocked, setVivaUnlocked] = useState(false);
   const [vivaResult, setVivaResult] = useState<{ score: number; feedback: string } | null>(null);
@@ -116,6 +120,8 @@ export default function LiveClassroom({
   const [activePageIndex, setActivePageIndex] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const pingTimerRef = useRef<number | null>(null);
+  const manualStopRef = useRef(false);
   const playerRef = useRef<Pcm24kPlayer | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const inputCtxRef = useRef<AudioContext | null>(null);
@@ -125,6 +131,11 @@ export default function LiveClassroom({
   const mutedRef = useRef(false);
   const statusRef = useRef<LiveStatus>('idle');
   const micLevelRef = useRef(0);
+  const teacherSpeakingRef = useRef(false);
+  const micModeRef = useRef<'auto' | 'hold'>('auto');
+  const holdingTalkRef = useRef(false);
+  const lastLoudVoiceAtRef = useRef(0);
+  const loudStreakRef = useRef(0);
   const teacherBufferRef = useRef('');
   const studentBufferRef = useRef('');
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
@@ -134,6 +145,9 @@ export default function LiveClassroom({
 
   mutedRef.current = isMuted;
   statusRef.current = status;
+  teacherSpeakingRef.current = isTeacherSpeaking;
+  micModeRef.current = micMode;
+  holdingTalkRef.current = isHoldingTalk;
 
   const isBengali = lesson.language === 'bn' || lesson.language === 'banglish';
 
@@ -252,7 +266,12 @@ export default function LiveClassroom({
     }
   }, []);
 
-  const stopLiveClass = useCallback(() => {
+  const stopLiveClass = useCallback((isManual = true) => {
+    manualStopRef.current = isManual;
+    if (pingTimerRef.current !== null) {
+      window.clearInterval(pingTimerRef.current);
+      pingTimerRef.current = null;
+    }
     if (wsRef.current) {
       try {
         if (wsRef.current.readyState === WebSocket.OPEN) {
@@ -445,8 +464,11 @@ export default function LiveClassroom({
 
   const startLiveClass = useCallback(
     async (startingSubtopic?: string) => {
-      stopLiveClass();
+      stopLiveClass(false);
+      manualStopRef.current = false;
       setErrorMsg(null);
+      setMicUnavailable(false);
+      statusRef.current = 'connecting';
       setStatus('connecting');
       setActiveSubtab('board');
       setLaserEnabled(true);
@@ -456,34 +478,71 @@ export default function LiveClassroom({
       setCurrentStudentLine('');
 
       try {
-        // Create & resume input AudioContext SYNCHRONOUSLY inside the user's Start click gesture
-        // so browsers never leave it suspended (which would silently drop all microphone audio).
-        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-        const inputCtx = new AudioCtx();
-        inputCtxRef.current = inputCtx;
-        if (inputCtx.state === 'suspended') {
-          inputCtx.resume().catch(() => {});
-        }
-
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
-        micStreamRef.current = stream;
-
+        // Unlock speaker audio SYNCHRONOUSLY inside the user's Start click gesture
+        // so browsers never block the AI tutor's voice playback.
         const player = new Pcm24kPlayer((speaking) => {
           setIsTeacherSpeaking(speaking);
         });
+        player.unlock();
         playerRef.current = player;
+
+        // Create & resume input AudioContext SYNCHRONOUSLY if supported.
+        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+        let inputCtx: AudioContext | null = null;
+        if (AudioCtx) {
+          try {
+            inputCtx = new AudioCtx();
+            inputCtxRef.current = inputCtx;
+            if (inputCtx.state === 'suspended') {
+              inputCtx.resume().catch(() => {});
+            }
+          } catch {
+            inputCtx = null;
+            inputCtxRef.current = null;
+          }
+        }
+
+        // Soft mic acquisition: if the laptop has no mic, permission is denied, or
+        // the embedded iframe blocks microphone capture, STILL start the live class
+        // in Listen + Smartboard + Typed/Photo Doubt mode instead of failing hard.
+        let stream: MediaStream | null = null;
+        if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function') {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true,
+              },
+            });
+            micStreamRef.current = stream;
+          } catch {
+            stream = null;
+            micStreamRef.current = null;
+            setMicUnavailable(true);
+          }
+        } else {
+          setMicUnavailable(true);
+        }
 
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const ws = new WebSocket(`${protocol}//${window.location.host}/api/live-tutor`);
         wsRef.current = ws;
 
         ws.onopen = () => {
+          if (pingTimerRef.current !== null) {
+            window.clearInterval(pingTimerRef.current);
+          }
+          pingTimerRef.current = window.setInterval(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              try {
+                ws.send(JSON.stringify({ type: 'ping' }));
+              } catch {
+                // Ignore transient send error
+              }
+            }
+          }, 20000);
+
           if (strictSession && !document.fullscreenElement) {
             document.documentElement.requestFullscreen?.().catch(() => {});
           }
@@ -524,6 +583,8 @@ export default function LiveClassroom({
               parentMode: Boolean(parentMode),
               pendingHwSummary: parentMode?.pendingSummary,
               studentName: parentMode?.studentName,
+              teachingPace,
+              isDoubtBatch: Boolean(lesson.isDoubtBatch),
             }),
           );
         };
@@ -536,39 +597,87 @@ export default function LiveClassroom({
             return;
           }
 
+          if (msg.type === 'pong') {
+            return;
+          }
+
           if (msg.type === 'ready') {
             statusRef.current = 'live';
             setStatus('live');
 
-            const activeInputCtx = inputCtxRef.current ?? new AudioCtx();
-            inputCtxRef.current = activeInputCtx;
-            if (activeInputCtx.state === 'suspended') {
-              activeInputCtx.resume().catch(() => {});
-            }
-            const source = activeInputCtx.createMediaStreamSource(stream);
-            const processor = activeInputCtx.createScriptProcessor(2048, 1, 1);
-            // Silent gain node keeps ScriptProcessor running WITHOUT echoing mic back to speakers
-            const silentGain = activeInputCtx.createGain();
-            silentGain.gain.value = 0;
-            processorRef.current = processor;
-            silentGainRef.current = silentGain;
+            if (stream && AudioCtx) {
+              try {
+                const activeInputCtx = inputCtxRef.current ?? new AudioCtx();
+                inputCtxRef.current = activeInputCtx;
+                if (activeInputCtx.state === 'suspended') {
+                  activeInputCtx.resume().catch(() => {});
+                }
+                const source = activeInputCtx.createMediaStreamSource(stream);
+                const processor = activeInputCtx.createScriptProcessor(2048, 1, 1);
+                // Silent gain node keeps ScriptProcessor running WITHOUT echoing mic back to speakers
+                const silentGain = activeInputCtx.createGain();
+                silentGain.gain.value = 0;
+                processorRef.current = processor;
+                silentGainRef.current = silentGain;
 
-            processor.onaudioprocess = (e) => {
-              if (ws.readyState !== WebSocket.OPEN || mutedRef.current || statusRef.current !== 'live') {
-                micLevelRef.current = 0;
-                return;
+                processor.onaudioprocess = (e) => {
+                  if (ws.readyState !== WebSocket.OPEN || mutedRef.current || statusRef.current !== 'live') {
+                    micLevelRef.current = 0;
+                    loudStreakRef.current = 0;
+                    return;
+                  }
+                  try {
+                    const raw = e.inputBuffer.getChannelData(0);
+                    const lvl = computeRmsLevel(raw);
+                    micLevelRef.current = lvl;
+
+                    // Bulletproof Push-to-Talk mode: send audio ONLY while the student holds the Talk button
+                    if (micModeRef.current === 'hold') {
+                      if (!holdingTalkRef.current) {
+                        loudStreakRef.current = 0;
+                        return;
+                      }
+                    } else {
+                      // Auto Smart Listen with Acoustic Echo Shield + RMS Noise Gate:
+                      // Stops laptop speaker echo, fan noise & breathing from triggering phantom "হ্যাঁ হ্যাঁ" replies!
+                      const nowMs = Date.now();
+                      const teacherTalking = teacherSpeakingRef.current;
+                      if (teacherTalking) {
+                        // Require 3 consecutive clearly-loud frames to barge in over speaker echo
+                        if (lvl >= 0.11) {
+                          loudStreakRef.current += 1;
+                        } else {
+                          loudStreakRef.current = 0;
+                        }
+                        if (loudStreakRef.current < 3) {
+                          return;
+                        }
+                        lastLoudVoiceAtRef.current = nowMs;
+                      } else {
+                        // Quiet room noise gate (0.025 RMS) with 450ms trailing hangover so word endings never clip
+                        if (lvl >= 0.025) {
+                          lastLoudVoiceAtRef.current = nowMs;
+                        } else if (nowMs - lastLoudVoiceAtRef.current > 450) {
+                          return;
+                        }
+                      }
+                    }
+
+                    const downsampled = downsampleFloat32(raw, activeInputCtx.sampleRate, 16000);
+                    const b64 = floatTo16BitPCMBase64(downsampled);
+                    ws.send(JSON.stringify({ type: 'audio', data: b64 }));
+                  } catch {
+                    // Ignore transient mic frame errors
+                  }
+                };
+
+                source.connect(processor);
+                processor.connect(silentGain);
+                silentGain.connect(activeInputCtx.destination);
+              } catch {
+                setMicUnavailable(true);
               }
-              const raw = e.inputBuffer.getChannelData(0);
-              const lvl = computeRmsLevel(raw);
-              micLevelRef.current = lvl;
-              const downsampled = downsampleFloat32(raw, activeInputCtx.sampleRate, 16000);
-              const b64 = floatTo16BitPCMBase64(downsampled);
-              ws.send(JSON.stringify({ type: 'audio', data: b64 }));
-            };
-
-            source.connect(processor);
-            processor.connect(silentGain);
-            silentGain.connect(activeInputCtx.destination);
+            }
           } else if (msg.type === 'audio' && msg.data) {
             playerRef.current?.enqueueBase64Pcm(msg.data);
           } else if (msg.type === 'input_transcript' && msg.text) {
@@ -677,37 +786,57 @@ export default function LiveClassroom({
             flushTeacherLine();
             flushStudentLine();
           } else if (msg.type === 'error') {
-            setErrorMsg(msg.message || 'Live voice connection error.');
+            const errText = msg.message || (isBengali ? 'লাইভ ক্লাসের সংযোগে সমস্যা হয়েছে। আবার Start চাপো।' : 'Live voice connection error. Please press Start again.');
+            stopLiveClass(true);
+            setErrorMsg(errText);
             setStatus('error');
-            stopLiveClass();
-            setErrorMsg(msg.message || 'Live voice connection error.');
           } else if (msg.type === 'closed') {
-            if (statusRef.current === 'live' || statusRef.current === 'connecting') {
-              stopLiveClass();
+            const wasActive = statusRef.current === 'live' || statusRef.current === 'connecting';
+            if (wasActive && !manualStopRef.current) {
+              stopLiveClass(false);
+              setErrorMsg(
+                isBengali
+                  ? 'লাইভ ক্লাস সেশনটি বন্ধ হয়ে গেছে। আবার চালিয়ে যেতে Start চাপো।'
+                  : 'The live class session ended. Press Start Live Class to resume.',
+              );
+              setStatus('error');
             }
           }
         };
 
         ws.onerror = () => {
-          setErrorMsg('Could not connect to the live voice tutor. Please try again.');
-          stopLiveClass();
-          setErrorMsg('Could not connect to the live voice tutor. Please try again.');
+          const msgText = isBengali
+            ? 'লাইভ ক্লাস সার্ভারে কানেক্ট করা যায়নি। ইন্টারনেট চেক করে আবার Start চাপো।'
+            : 'Could not connect to the live voice tutor. Please check your connection and press Start again.';
+          stopLiveClass(false);
+          setErrorMsg(msgText);
+          setStatus('error');
         };
 
-        ws.onclose = () => {
-          if (statusRef.current === 'live') {
-            stopLiveClass();
+        ws.onclose = (ev) => {
+          if (pingTimerRef.current !== null) {
+            window.clearInterval(pingTimerRef.current);
+            pingTimerRef.current = null;
+          }
+          const wasActive = statusRef.current === 'live' || statusRef.current === 'connecting';
+          if (wasActive && !manualStopRef.current) {
+            stopLiveClass(false);
+            const codeHint = ev?.code && ev.code !== 1000 ? ` (code ${ev.code})` : '';
+            setErrorMsg(
+              isBengali
+                ? `লাইভ ক্লাস কানেকশন কেটে গেছে${codeHint}। আবার Start চাপলেই ক্লাস চালু হবে।`
+                : `Live class disconnected${codeHint}. Press Start Live Class to reconnect.`,
+            );
+            setStatus('error');
           }
         };
       } catch (err: any) {
-        stopLiveClass();
-        const isDenied = err?.name === 'NotAllowedError' || /permission|denied/i.test(err?.message || '');
+        stopLiveClass(false);
         setErrorMsg(
-          isDenied
-            ? isBengali
-              ? 'লাইভ ক্লাসের জন্য ব্রাউজারে মাইক্রোফোনের অনুমতি (Allow Microphone) দিন, তারপর আবার Start চাপুন।'
-              : 'Please allow microphone access in your browser to start the live voice class.'
-            : err?.message || 'Could not start microphone.',
+          err?.message ||
+            (isBengali
+              ? 'ক্লাস শুরু করা যায়নি। আবার চেষ্টা করো।'
+              : 'Could not start the live class. Please try again.'),
         );
         setStatus('error');
       }
@@ -723,6 +852,7 @@ export default function LiveClassroom({
       stopLiveClass,
       strictSession,
       teacherVoice,
+      teachingPace,
     ],
   );
 
@@ -1005,18 +1135,20 @@ export default function LiveClassroom({
               </button>
             ) : (
               <div className="flex flex-wrap items-center justify-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIsMuted((m) => !m)}
-                  className={`inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold rounded-full border transition-colors cursor-pointer ${
-                    isMuted
-                      ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300'
-                      : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'
-                  }`}
-                >
-                  {isMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
-                  <span>{isMuted ? 'Unmute' : 'Mute'}</span>
-                </button>
+                {!micUnavailable && (
+                  <button
+                    type="button"
+                    onClick={() => setIsMuted((m) => !m)}
+                    className={`inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold rounded-full border transition-colors cursor-pointer ${
+                      isMuted
+                        ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300'
+                        : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'
+                    }`}
+                  >
+                    {isMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+                    <span>{isMuted ? 'Unmute' : 'Mute'}</span>
+                  </button>
+                )}
 
                 <input
                   ref={fileRef}
@@ -1097,38 +1229,158 @@ export default function LiveClassroom({
           {/* Live Mic Signal & Quick Interrupt Box (always visible when live) */}
           {status === 'live' && (
             <div className="w-full space-y-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
-              <div className="flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-400">
-                <span className="shrink-0 font-medium">
-                  {isMuted
-                    ? isBengali
-                      ? 'মাইক মিউট'
-                      : 'Mic muted'
-                    : studentSpeaking
-                    ? isBengali
-                      ? 'শুনছি...'
-                      : 'Hearing you...'
-                    : isBengali
-                    ? 'মাইক চালু'
-                    : 'Mic live'}
+              {/* Teaching Pace Toggle (Slow by default so student absorbs every step) */}
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="text-slate-500 dark:text-slate-400 font-medium">
+                  {isBengali ? 'পড়ানোর গতি:' : 'Pace:'}
                 </span>
-                <div className="flex-1 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                  <div
-                    className={`h-full rounded-full transition-all duration-75 ${
-                      isMuted ? 'bg-amber-400' : studentSpeaking ? 'bg-emerald-500' : 'bg-blue-500'
-                    }`}
-                    style={{ width: `${Math.min(100, Math.round(micLevelUi * 100))}%` }}
-                  />
+                <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 bg-slate-50 dark:bg-slate-800/70">
+                  {(['slow', 'normal'] as const).map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => {
+                        setTeachingPace(p);
+                        if (wsRef.current?.readyState === WebSocket.OPEN) {
+                          wsRef.current.send(
+                            JSON.stringify({
+                              type: 'context_update',
+                              text:
+                                p === 'slow'
+                                  ? 'STUDENT PREFERENCE UPDATE: Slow down noticeably! Speak calmly, explain ONLY ONE tiny step at a time, pause gently, and wait for the student.'
+                                  : 'STUDENT PREFERENCE UPDATE: Use a normal comfortable teaching pace (2-3 crisp sentences per turn).',
+                            }),
+                          );
+                        }
+                      }}
+                      className={`px-2.5 py-0.5 rounded-md font-semibold transition-colors cursor-pointer ${
+                        teachingPace === p
+                          ? 'bg-blue-600 text-white'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {p === 'slow' ? (isBengali ? 'আস্তে (Slow)' : 'Slow') : isBengali ? 'স্বাভাবিক' : 'Normal'}
+                    </button>
+                  ))}
                 </div>
-                {micSuspended && (
-                  <button
-                    type="button"
-                    onClick={() => inputCtxRef.current?.resume().catch(() => {})}
-                    className="px-2 py-0.5 rounded bg-amber-600 text-white font-semibold cursor-pointer"
-                  >
-                    {isBengali ? 'চালু করো' : 'Fix Mic'}
-                  </button>
-                )}
               </div>
+
+              {micUnavailable ? (
+                <div className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-300 text-left leading-relaxed">
+                  {isBengali
+                    ? 'মাইক পাওয়া যায়নি — নিচের বক্সে লিখে বা ছবি দিয়ে প্রশ্ন করো, টিউটর মুখে ও বোর্ডে উত্তর দেবেন!'
+                    : 'No mic detected — type or upload a photo below and your tutor will explain aloud and on the board!'}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {/* Mic Mode Switcher: Auto (Echo Shield) vs Hold-to-Talk */}
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="text-slate-500 dark:text-slate-400 font-medium">
+                      {isBengali ? 'কথা বলার মোড:' : 'Mic mode:'}
+                    </span>
+                    <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 bg-slate-50 dark:bg-slate-800/70">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMicMode('auto');
+                          setIsHoldingTalk(false);
+                        }}
+                        className={`px-2.5 py-0.5 rounded-md font-semibold transition-colors cursor-pointer ${
+                          micMode === 'auto'
+                            ? 'bg-slate-900 dark:bg-blue-600 text-white'
+                            : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {isBengali ? 'অটো' : 'Auto'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMicMode('hold')}
+                        className={`px-2.5 py-0.5 rounded-md font-semibold transition-colors cursor-pointer ${
+                          micMode === 'hold'
+                            ? 'bg-slate-900 dark:bg-blue-600 text-white'
+                            : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {isBengali ? 'চেপে ধরে বলো' : 'Hold to talk'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {micMode === 'hold' ? (
+                    <button
+                      type="button"
+                      onPointerDown={() => {
+                        playerRef.current?.flush();
+                        holdingTalkRef.current = true;
+                        setIsHoldingTalk(true);
+                      }}
+                      onPointerUp={() => {
+                        holdingTalkRef.current = false;
+                        setIsHoldingTalk(false);
+                      }}
+                      onPointerLeave={() => {
+                        holdingTalkRef.current = false;
+                        setIsHoldingTalk(false);
+                      }}
+                      onPointerCancel={() => {
+                        holdingTalkRef.current = false;
+                        setIsHoldingTalk(false);
+                      }}
+                      className={`w-full py-2.5 rounded-xl text-xs font-semibold transition-all select-none touch-none cursor-pointer ${
+                        isHoldingTalk
+                          ? 'bg-emerald-600 text-white shadow-sm'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:border-blue-400'
+                      }`}
+                    >
+                      {isHoldingTalk
+                        ? isBengali
+                          ? 'শুনছি... এখন প্রশ্ন করো'
+                          : 'Listening... speak now'
+                        : isBengali
+                        ? 'চেপে ধরে প্রশ্ন বলো (কোনো নয়েজ যাবে না)'
+                        : 'Hold to speak your question'}
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+                      <span className="shrink-0 font-medium">
+                        {isMuted
+                          ? isBengali
+                            ? 'মাইক মিউট'
+                            : 'Mic muted'
+                          : studentSpeaking
+                          ? isBengali
+                            ? 'শুনছি...'
+                            : 'Hearing you...'
+                          : isTeacherSpeaking
+                          ? isBengali
+                            ? 'টিউটর বলছেন...'
+                            : 'Echo shield on'
+                          : isBengali
+                          ? 'মাইক চালু'
+                          : 'Mic ready'}
+                      </span>
+                      <div className="flex-1 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all duration-75 ${
+                            isMuted ? 'bg-amber-400' : studentSpeaking ? 'bg-emerald-500' : 'bg-blue-500'
+                          }`}
+                          style={{ width: `${Math.min(100, Math.round(micLevelUi * 100))}%` }}
+                        />
+                      </div>
+                      {micSuspended && (
+                        <button
+                          type="button"
+                          onClick={() => inputCtxRef.current?.resume().catch(() => {})}
+                          className="px-2 py-0.5 rounded bg-amber-600 text-white font-semibold cursor-pointer"
+                        >
+                          {isBengali ? 'চালু করো' : 'Fix Mic'}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <form
                 onSubmit={(e) => {

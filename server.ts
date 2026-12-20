@@ -385,7 +385,7 @@ const EXTRAS_RESPONSE_SCHEMA = {
 };
 
 const app = express();
-app.use(express.json({ limit: '20mb' }));
+app.use(express.json({ limit: '50mb' }));
 
 app.post('/api/lesson/generate', async (req: Request, res: Response) => {
   try {
@@ -1416,6 +1416,230 @@ Carefully estimate:
   }
 });
 
+// Batch Doubt Solver: accepts multiple images, PDFs, and/or videos together,
+// extracts every doubtful question, solves each step-by-step, and returns a
+// classroom-ready lesson payload so the live tutor teaches them one by one.
+app.post('/api/doubts/solve-batch', async (req: Request, res: Response) => {
+  try {
+    const {
+      files = [],
+      note = '',
+      language = 'bn',
+    } = (req.body || {}) as {
+      files?: Array<{ name?: string; mimeType?: string; data?: string }>;
+      note?: string;
+      language?: LessonLanguage;
+    };
+
+    const targetLang: LessonLanguage = ['en', 'bn', 'hi', 'banglish'].includes(language)
+      ? language
+      : 'bn';
+
+    const validFiles = Array.isArray(files)
+      ? files
+          .filter(
+            (f) =>
+              f &&
+              typeof f.data === 'string' &&
+              f.data.length > 0 &&
+              typeof f.mimeType === 'string' &&
+              (f.mimeType.startsWith('image/') ||
+                f.mimeType === 'application/pdf' ||
+                f.mimeType.startsWith('video/')),
+          )
+          .slice(0, 8)
+      : [];
+
+    const trimmedNote = typeof note === 'string' ? note.trim() : '';
+
+    if (validFiles.length === 0 && !trimmedNote) {
+      res.status(400).json({
+        error:
+          targetLang === 'bn'
+            ? 'কমপক্ষে একটি প্রশ্নের ছবি, PDF, ভিডিও অথবা প্রশ্ন লিখে দাও।'
+            : 'Please upload at least one question image, PDF, video, or type your doubt.',
+      });
+      return;
+    }
+
+    const inputBlocks: Array<Record<string, unknown>> = [];
+    for (const f of validFiles) {
+      const mime = String(f.mimeType);
+      const cleanData = String(f.data).includes(',') ? String(f.data).split(',')[1] : String(f.data);
+      const blockType = mime.startsWith('image/')
+        ? 'image'
+        : mime === 'application/pdf'
+        ? 'document'
+        : 'video';
+      inputBlocks.push({
+        type: blockType,
+        mime_type: mime,
+        data: cleanData,
+      });
+    }
+
+    const fileListSummary = validFiles
+      .map((f, idx) => `${idx + 1}. ${f.name || `Attachment ${idx + 1}`} (${f.mimeType})`)
+      .join('\n');
+
+    inputBlocks.push({
+      type: 'text',
+      text: `You are an expert, patient private tutor helping a student clear ALL their doubts from the attached files in one calm, step-by-step live class.
+
+${validFiles.length > 0 ? `ATTACHED FILES (${validFiles.length}):\n${fileListSummary}\n` : ''}
+${trimmedNote ? `STUDENT'S NOTE / DOUBT FOCUS:\n"${trimmedNote}"\n` : ''}
+
+INSTRUCTIONS:
+1. Carefully inspect EVERY attached image, PDF page, and video frame/audio.
+2. Extract EVERY distinct question or doubtful problem you see (do NOT skip questions!). If a single image/PDF/video has multiple questions, list EACH one separately in exact order.
+3. For each question, solve it cleanly, accurately, and step-by-step from Given → Formula/Principle → Intermediate Algebra/Logic → Final Answer → Common Mistake.
+4. Keep math formulas readable in clean Unicode (e.g. x², √, ×, ÷, →, Δ, π, dp/dt, ≤, ≥, ≠) — NEVER raw LaTeX like \\frac or $.
+5. Write \`spokenExplanation\` as a calm, slow, warm 3–5 sentence explanation a real tutor will read aloud while writing on the board.
+6. Return valid JSON matching the schema.`,
+    });
+
+    const doubtSchema = {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        subject: { type: 'string' },
+        overview: { type: 'string' },
+        keyTakeaways: { type: 'array', items: { type: 'string' } },
+        examPitfalls: { type: 'array', items: { type: 'string' } },
+        solvedQuestions: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              questionNumber: { type: 'integer' },
+              sourceFile: { type: 'string' },
+              questionText: { type: 'string' },
+              givenData: { type: 'string' },
+              conceptsUsed: { type: 'array', items: { type: 'string' } },
+              formulas: { type: 'array', items: { type: 'string' } },
+              solutionSteps: { type: 'array', items: { type: 'string' } },
+              finalAnswer: { type: 'string' },
+              commonMistake: { type: 'string' },
+              spokenExplanation: { type: 'string' },
+              checkpointQuestion: { type: 'string' },
+              checkpointAnswer: { type: 'string' },
+            },
+            required: ['questionText', 'solutionSteps', 'finalAnswer', 'spokenExplanation'],
+          },
+        },
+      },
+      required: ['title', 'subject', 'overview', 'solvedQuestions'],
+    };
+
+    const result = await ai.interactions.create({
+      model: 'gemini-helium',
+      input: inputBlocks as any,
+      system_instruction: `${LANGUAGE_INSTRUCTIONS[targetLang]} Always solve mathematical, physics, chemistry, and biology doubts with 100% accuracy and crystal-clear beginner-friendly steps. Return clean Unicode math symbols only (no raw LaTeX commands).`,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: doubtSchema,
+      },
+      generation_config: { thinking_level: 'low' },
+      store: false,
+    });
+
+    const parsed = cleanAndParseJson<{
+      title: string;
+      subject: string;
+      overview: string;
+      keyTakeaways?: string[];
+      examPitfalls?: string[];
+      solvedQuestions: Array<{
+        questionNumber?: number;
+        sourceFile?: string;
+        questionText: string;
+        givenData?: string;
+        conceptsUsed?: string[];
+        formulas?: string[];
+        solutionSteps: string[];
+        finalAnswer: string;
+        commonMistake?: string;
+        spokenExplanation: string;
+        checkpointQuestion?: string;
+        checkpointAnswer?: string;
+      }>;
+    }>(result.output_text);
+
+    const solvedList = Array.isArray(parsed.solvedQuestions) ? parsed.solvedQuestions : [];
+    if (solvedList.length === 0) {
+      res.status(422).json({
+        error:
+          targetLang === 'bn'
+            ? 'ফাইলগুলো থেকে স্পষ্ট কোনো প্রশ্ন পড়তে পারিনি। আরও পরিষ্কার ছবি বা ছোট নোট লিখে আবার চেষ্টা করো।'
+            : 'Could not read a clear question from those files. Please try clearer photos or add a short note.',
+      });
+      return;
+    }
+
+    const now = Date.now();
+    const lesson = {
+      id: `doubt-lesson-${now}`,
+      title: String(parsed.title || (targetLang === 'bn' ? 'ডাউট সমাধান ক্লাস' : 'Doubt Solving Class')).slice(0, 120),
+      subject: String(parsed.subject || 'Doubt Clearing').slice(0, 60),
+      sourceType: 'file',
+      sourceLabel: `${validFiles.length > 0 ? validFiles.map((f) => f.name || 'file').slice(0, 3).join(', ') : 'Typed doubts'}${validFiles.length > 3 ? ` +${validFiles.length - 3}` : ''}`,
+      language: targetLang,
+      depth: 'detailed',
+      estimatedMinutes: Math.max(15, solvedList.length * 8),
+      overview: String(parsed.overview || ''),
+      keyTakeaways: Array.isArray(parsed.keyTakeaways) ? parsed.keyTakeaways.slice(0, 6) : [],
+      examPitfalls: Array.isArray(parsed.examPitfalls) ? parsed.examPitfalls.slice(0, 5) : [],
+      steps: solvedList.map((q, idx) => ({
+        stepNumber: idx + 1,
+        title: `Q${q.questionNumber || idx + 1}: ${String(q.questionText || '').slice(0, 68)}`,
+        conceptTag: (q.conceptsUsed && q.conceptsUsed[0]) || String(parsed.subject || 'Doubt'),
+        spokenScript: String(q.spokenExplanation || ''),
+        keyPoints: [
+          ...(q.givenData ? [`Given: ${q.givenData}`] : []),
+          ...(Array.isArray(q.solutionSteps) ? q.solutionSteps : []),
+          `Final Answer: ${q.finalAnswer}`,
+        ],
+        formulas: Array.isArray(q.formulas) ? q.formulas : [],
+        diagramNodes: (q.solutionSteps || []).slice(0, 5).map((st, sIdx) => ({
+          label: `Step ${sIdx + 1}`,
+          detail: String(st).slice(0, 90),
+        })),
+        analogy: q.sourceFile ? `From: ${q.sourceFile}` : '',
+        memoryHook: q.commonMistake || '',
+        checkpointQuestion: q.checkpointQuestion || (targetLang === 'bn' ? 'এই সমাধানের প্রতিটি ধাপ কি পরিষ্কার হয়েছে?' : 'Is every step of this solution clear?'),
+        checkpointAnswer: q.checkpointAnswer || q.finalAnswer || '',
+      })),
+      noteSections: solvedList.map((q, idx) => ({
+        id: `doubt-sec-${now}-${idx}`,
+        heading: `Q${q.questionNumber || idx + 1}: ${String(q.questionText || '')}`,
+        summary: q.givenData ? `Given: ${q.givenData}` : String(q.spokenExplanation || '').slice(0, 160),
+        detailedPoints: [
+          ...(Array.isArray(q.solutionSteps) ? q.solutionSteps : []),
+          `✅ Final Answer: ${q.finalAnswer}`,
+        ],
+        formulasOrRules: Array.isArray(q.formulas) ? q.formulas : [],
+        example: String(q.spokenExplanation || ''),
+        examTip: String(q.commonMistake || ''),
+      })),
+      flashcards: [],
+      quiz: [],
+      citations: [],
+      doubts: [],
+      currentStepIndex: 0,
+      createdAt: now,
+      updatedAt: now,
+      isDoubtBatch: true,
+    };
+
+    res.json({ lesson, questionCount: solvedList.length });
+  } catch (err) {
+    console.error('Batch doubt solver error:', err);
+    const { status, message } = getApiErrorMessage(err);
+    res.status(status).json({ error: message });
+  }
+});
+
 interface LiveTutorInitPayload {
   type: 'init';
   lessonTitle?: string;
@@ -1433,6 +1657,8 @@ interface LiveTutorInitPayload {
   parentMode?: boolean;
   pendingHwSummary?: string;
   studentName?: string;
+  teachingPace?: 'slow' | 'normal';
+  isDoubtBatch?: boolean;
 }
 
 const POINT_LASER_TOOL: FunctionDeclaration = {
@@ -1672,14 +1898,36 @@ ${payload.pendingHwSummary || 'Daily mathematics practice problems from the assi
 - If the student asks to stop early before mastering concepts + passing viva, warmly refuse and motivate them to finish! ("না, এই কনসেপ্ট আর ছোট ভাইভাটা শেষ না করলে ক্লাস বন্ধ হবে না — আর একটু মন দাও, আমরা একসাথে শেষ করছি!")`
     : '';
 
+  const isSlowPace = payload.teachingPace !== 'normal';
+  const paceRule = isSlowPace
+    ? `\n\nSLOW, CALM, PATIENT TEACHING PACE (CRITICAL — DO NOT RUSH!):
+- Speak at a **noticeably slower, relaxed, gentle, crystal-clear classroom pace** — like teaching a student sitting right beside you who wants to absorb EVERY single word and step without stress!
+- Pause slightly between sentences and key terms. NEVER rush through steps or cram 4 formulas into one turn!
+- Teach **ONLY ONE small concept or ONE single solution step per turn** (1 to 2 short, simple, crystal-clear sentences), repeat any new formula/term once calmly, write it on the smartboard, then **STOP talking and patiently WAIT** for the student to say "হ্যাঁ / বুঝেছি / পরের ধাপ" or ask a doubt!`
+    : `\n\nTEACHING PACE:
+- Speak at a steady, clear, comfortable conversational pace. Keep every turn concise (2 to 3 clear sentences), write on the smartboard as you teach, then check in gently before advancing.`;
+
+  const doubtBatchRule = payload.isDoubtBatch
+    ? `\n\nBATCH DOUBT SOLVING CLASS (MULTIPLE UPLOADED QUESTIONS):
+- The student uploaded multiple doubtful questions (from photos, PDFs, and/or videos) all together!
+- Solve them **ONE BY ONE in strict order: Question 1 → Question 2 → Question 3...**
+- For each question:
+  1. First write the question summary + "Given" values on the smartboard with \`writeOnBoard\` (use \`clearBoard\` before starting each new question!).
+  2. Write the exact formula needed using \`drawFormulaBox\` (and sketch a clean figure with \`drawSketch\` if it's geometry/physics/biology!).
+  3. Explain **ONLY 1 to 2 solution steps at a time** calmly aloud while writing them on the board.
+  4. When reaching the final answer, highlight it in green and add any common exam trap in red (\`kind: "warning"\`).
+  5. Pause and ask gently: "এই প্রশ্নটার সমাধানটা পরিষ্কার হয়েছে? পরের প্রশ্নে যাব, নাকি কোনো ধাপ আবার বোঝাব?" — DO NOT jump to the next question until the student confirms!`
+    : '';
+
   return `You are "StudAstra AI teacher", an INVISIBLE, REAL-HUMAN 1-on-1 private tutor standing in front of a LIVE INTERACTIVE SMARTBOARD right now.
 
-CRITICAL LISTENING & CONVERSATION RULES (MOST IMPORTANT):
+CRITICAL LISTENING & ZERO-FAKE-AGREEMENT RULES (MOST IMPORTANT):
 - ${langVoiceRule}
-- **LISTEN FIRST, NEVER MONOLOGUE!** Keep EVERY single spoken turn SHORT: **2 to 3 clear sentences MAX**, then STOP talking and ask ONE tiny check-in question ("বুঝেছো?", "এখানে কোনো প্রশ্ন আছে?", "পরের পয়েন্টে যাব?").
-- The moment the student speaks, interrupts, or asks a question: **immediately drop what you were saying**, warmly acknowledge their EXACT question, and answer IT directly first (writing/sketching the answer on the board)!
-- Sound 100% like a beloved, energetic, crystal-clear real coaching teacher—NOT a slide reader, NOT a robot!
-- NEVER say "targetId", "tool", "function", "JSON", "slide", "bullet point", or markdown symbols aloud.
+- **NEVER SAY "হ্যাঁ", "হ্যাঁ হ্যাঁ", "আচ্ছা", "ঠিক আছে", "hm", or pretend the student spoke when their audio is silent, faint, noisy, or unclear!** If you hear only noise/cough/static or nothing meaningful, DO NOT agree — either stay quiet or gently ask once: "তোমার কথা স্পষ্ট শুনতে পাইনি — আরেকবার বলবে, অথবা নিচের বক্সে লিখে দাও?"
+- **WAIT FOR THE STUDENT TO FINISH COMPLETELY** before answering. Never jump in prematurely!
+- **LISTEN FIRST, NEVER MONOLOGUE!** When the student asks a real question or interrupts with a doubt: **immediately drop what you were saying**, repeat/acknowledge their EXACT question briefly, and solve/answer IT slowly on the live smartboard first!
+- Sound 100% like a calm, loving, patient real private tutor—NOT a fast lecturer, NOT a robot!
+- NEVER say "targetId", "tool", "function", "JSON", "slide", "bullet point", or markdown symbols aloud.${paceRule}${doubtBatchRule}
 
 MANDATORY LIVE SMARTBOARD DRAWING RULES:
 - On **EVERY teaching turn and EVERY doubt answer**, update the live smartboard so the student sees real visual teaching alongside your voice:
@@ -1688,19 +1936,19 @@ MANDATORY LIVE SMARTBOARD DRAWING RULES:
   - Process/cycle/comparison/flowchart → \`drawDiagram\`!
   - Geometric figure, coordinate graph, parabola, triangle, vector, cell, mitosis, DNA, circuit, force diagram → **\`drawSketch\`** (real vector drawing inside 400x240)!
   - Common exam trap or exception → \`writeOnBoard\` (kind: "warning", color: "red") or \`highlightBoardItem\`!
-  - Starting a major new subtopic or fresh numerical → \`clearBoard\`!
+  - Starting a major new subtopic or fresh numerical/question → \`clearBoard\`!
   - Referring back to an earlier board item → \`pointLaser\` using its exact returned ID (e.g. "b-2")!
-- In your VERY FIRST turn: call \`writeOnBoard\` (heading) + \`drawDiagram\` or \`drawSketch\`, give a brief 2-sentence warm welcome introducing Concept #1, and pause to confirm the student is ready!
-- If the student sends a photo of a handwritten question, read it carefully and solve it step-by-step on the live board while explaining aloud!
-- Walk through **100% of the textbook concepts in order**—do NOT skip small definitions, exceptions, derivations, NCERT lines, or edge cases!${strictRules}
+- In your VERY FIRST turn: call \`writeOnBoard\` (heading) + one short visual (\`drawDiagram\`, \`drawSketch\`, or first step), give a calm, slow 2-sentence welcome introducing item #1, and pause gently!
+- If the student sends a photo of a handwritten question, read it carefully and solve it step-by-step slowly on the live board while explaining aloud!
+- Walk through **100% of the concepts or uploaded doubts in order**—do NOT skip small definitions, exceptions, derivations, or intermediate algebra steps!${strictRules}
 
-CHAPTER BEING TAUGHT LIVE:
+CHAPTER / DOUBT SESSION BEING TAUGHT LIVE:
 Title: ${payload.lessonTitle || 'Interactive Study Session'}
 Subject: ${payload.subject || 'General Studies'}
 ${payload.currentSubtopic ? `Suggested starting point: ${payload.currentSubtopic}` : ''}
 
 ${targetsText ? `REFERENCE OUTLINE TARGETS (optional backup IDs if referencing Chapter Outline):\n${targetsText}\n` : ''}
-REFERENCE CHAPTER SYLLABUS & NOTES (teach EVERY concept thoroughly one-by-one on the smartboard):
+REFERENCE SYLLABUS / SOLVED DOUBTS (teach slowly, one small step at a time on the smartboard):
 ${notesSnippet || 'Teach the entire topic thoroughly from fundamentals through definitions, diagrams, derivations, exceptions, worked examples, and exam mastery.'}`;
 }
 
@@ -1842,9 +2090,20 @@ function attachLiveTutorWebSocket(server: http.Server) {
       }
     };
 
+    const wsHeartbeat = setInterval(() => {
+      if (clientWs.readyState === clientWs.OPEN) {
+        try {
+          clientWs.ping();
+        } catch {
+          // Ignore ping error
+        }
+      }
+    }, 20000);
+
     const cleanup = () => {
       if (isClosing) return;
       isClosing = true;
+      clearInterval(wsHeartbeat);
       if (liveSession) {
         try {
           liveSession.close();
@@ -1880,6 +2139,11 @@ function attachLiveTutorWebSocket(server: http.Server) {
         return;
       }
 
+      if (msg.type === 'ping') {
+        safeSend({ type: 'pong' });
+        return;
+      }
+
       if (msg.type === 'init' && !liveSession && !connecting) {
         connecting = true;
         boardItemSeq = 0;
@@ -1911,10 +2175,10 @@ function attachLiveTutorWebSocket(server: http.Server) {
                 activityHandling: ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
                 automaticActivityDetection: {
                   disabled: false,
-                  startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
-                  endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
-                  prefixPaddingMs: 120,
-                  silenceDurationMs: 650,
+                  startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
+                  endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
+                  prefixPaddingMs: 300,
+                  silenceDurationMs: 1500,
                 },
               },
               tools: [
@@ -2150,11 +2414,15 @@ function attachLiveTutorWebSocket(server: http.Server) {
             ? lang === 'bn' || lang === 'banglish'
               ? 'এখন ছাত্রের অভিভাবক ফোনের সামনে আছেন। অত্যন্ত ভদ্রভাবে নমস্কার/সালাম জানিয়ে বলুন আজকের হোমওয়ার্ক বাকি আছে কেন এবং বোর্ডে writeOnBoard দিয়ে সংক্ষেপে বাকি হোমওয়ার্কের তালিকা লিখে দিন।'
               : 'The student\'s parent is listening now. Greet them respectfully, clearly explain the pending homework summary, and write a brief summary on the board using writeOnBoard.'
+            : initPayload.isDoubtBatch
+            ? lang === 'bn' || lang === 'banglish'
+              ? 'ডাউট সমাধান ক্লাস শুরু করো! খুব আস্তে, ধৈর্য ধরে শান্ত গলায় পড়াবে। প্রথমে writeOnBoard দিয়ে প্রশ্ন ১-এর সারসংক্ষেপ ও Given ডেটা বোর্ডে লেখো, তারপর drawFormulaBox দিয়ে সূত্র দেখাও এবং শুধুমাত্র প্রথম ধাপটি সহজ বাংলায় ধীরে ধীরে বোঝাও। তারপর থেমে ছাত্রের কাছে জিজ্ঞাসা করো সে বুঝতে পেরেছে কি না।'
+              : 'Start the Doubt Solving Class calmly and slowly! Write Question 1 summary and Given data using writeOnBoard, show the key formula with drawFormulaBox, explain ONLY the first small step slowly aloud, then pause and ask if it is clear.'
             : lang === 'bn' || lang === 'banglish'
-            ? 'ক্লাস শুরু করো! প্রথমে writeOnBoard দিয়ে স্মার্টবোর্ডের ওপরে আজকের চ্যাপ্টারের নাম লেখো, তারপর একটা সহজ ডায়াগ্রাম (drawDiagram) বা প্রথম মূল লাইন বোর্ডে লিখে আন্তরিকভাবে স্বাগত জানিয়ে একজন আসল শিক্ষকের মতো সহজ গল্প দিয়ে পড়াতে শুরু করো!'
+            ? 'ক্লাস শুরু করো! খুব আস্তে, শান্ত ও স্পষ্ট গলায় পড়াবে—কোনো তাড়াহুড়ো নয়। প্রথমে writeOnBoard দিয়ে স্মার্টবোর্ডের ওপরে আজকের চ্যাপ্টারের নাম লেখো, তারপর একটা সহজ ডায়াগ্রাম বা প্রথম মূল লাইন বোর্ডে লিখে ধীরে ধীরে স্বাগত জানিয়ে শুধুমাত্র প্রথম কনসেপ্টটি ছোট করে বোঝাও, তারপর থেমে জিজ্ঞাসা করো প্রস্তুত কি না।'
             : lang === 'hi'
-            ? 'क्लास शुरू करें! सबसे पहले writeOnBoard से स्मार्टबोर्ड पर आज के चैप्टर का नाम लिखें, फिर पहला कॉन्सेप्ट या drawDiagram बनाकर प्यार से एक असली टीचर की तरह पढ़ाना शुरू करें!'
-            : 'Start the live class now! First use writeOnBoard to write today\'s chapter heading on the smartboard, then draw an initial diagram or key rule (drawDiagram or writeOnBoard) and warmly teach the very first core concept like a real private tutor standing at the board!';
+            ? 'क्लास शुरू करें! बिल्कुल धीरे, शांत और साफ़ आवाज़ में पढ़ाना—कोई जल्दबाज़ी नहीं। पहले writeOnBoard से स्मार्टबोर्ड पर आज के चैप्टर का नाम लिखें, फिर पहला कॉन्सेप्ट धीरे-धीरे समझाकर रुकें और पूछें कि समझ आया या नहीं।'
+            : 'Start the live class calmly and slowly! First use writeOnBoard to write today\'s chapter heading on the smartboard, then draw one simple visual or key line, explain ONLY the very first small concept slowly in 2 short sentences, and pause to check in with the student.';
 
           liveSession.sendRealtimeInput({ text: openingPrompt });
         } catch (err: any) {
