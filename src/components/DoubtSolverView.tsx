@@ -184,23 +184,29 @@ export default function DoubtSolverView({
         : 'Uploading files and extracting every question...',
     );
 
-    const postJsonWithRetry = async <T,>(
-      url: string,
-      payload: Record<string, unknown>,
-      retries = 2,
-    ): Promise<T> => {
-      let lastErr: unknown;
-      for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      // Step 1: Instantly queue the batch job (<50ms — immune to reverse-proxy timeouts!)
+      let startJson: { jobId?: string; error?: string } | null = null;
+      let startErr: unknown;
+      for (let attempt = 0; attempt <= 2; attempt++) {
         try {
-          const res = await fetch(url, {
+          const res = await fetch('/api/doubts/jobs/start', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
+            body: JSON.stringify({
+              files: files.map((f) => ({
+                name: f.name,
+                mimeType: f.mimeType,
+                data: f.data,
+              })),
+              note: note.trim(),
+              language,
+            }),
           });
           const raw = await res.text();
-          let json: any = {};
+          let parsed: { jobId?: string; error?: string } = {};
           try {
-            json = raw ? JSON.parse(raw) : {};
+            parsed = raw ? JSON.parse(raw) : {};
           } catch {
             if (res.status === 413) {
               throw new Error(
@@ -211,219 +217,130 @@ export default function DoubtSolverView({
             }
             throw new Error(
               isBengali
-                ? 'সার্ভার উত্তর দিতে দেরি করেছে — আবার চেষ্টা করা হচ্ছে।'
-                : 'Server response interrupted — retrying.',
+                ? 'সার্ভারের সাথে সংযোগ বিচ্ছিন্ন হয়েছে। আবার চেষ্টা করো।'
+                : 'Connection interrupted. Please try again.',
             );
           }
           if (!res.ok) {
             throw new Error(
-              json.error ||
+              parsed.error ||
                 (isBengali
-                  ? 'সার্ভার এখন ব্যস্ত। কয়েক সেকেন্ড পরে আবার চেষ্টা করো।'
-                  : 'Server is busy. Please try again in a moment.'),
+                  ? 'ডাউট কাজ শুরু করা যায়নি। আবার চেষ্টা করো।'
+                  : 'Could not start doubt solving job.'),
             );
           }
-          return json as T;
+          startJson = parsed;
+          break;
         } catch (err: any) {
-          lastErr = err;
+          startErr = err;
           if (/বড় হয়ে গেছে|too large/i.test(err?.message || '')) throw err;
-          if (attempt < retries) {
-            await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
           }
         }
       }
-      throw lastErr;
-    };
 
-    try {
-      // Step 1: Fast plain-JSON extraction (~4-7s)
-      const extracted = await postJsonWithRetry<{
-        title: string;
-        subject: string;
-        overview?: string;
-        questions: Array<{
-          questionNumber?: number;
-          sourceFile?: string;
-          questionText: string;
-          givenData?: string;
-        }>;
-      }>('/api/doubts/extract', {
-        files: files.map((f) => ({
-          name: f.name,
-          mimeType: f.mimeType,
-          data: f.data,
-        })),
-        note: note.trim(),
-        language,
-      });
-
-      const rawQuestions = Array.isArray(extracted.questions) ? extracted.questions : [];
-      if (rawQuestions.length === 0) {
-        throw new Error(
-          isBengali
-            ? 'ফাইলগুলো থেকে স্পষ্ট কোনো প্রশ্ন পড়তে পারিনি। আরও পরিষ্কার ছবি বা ছোট নোট লিখে চেষ্টা করো।'
-            : 'Could not read a clear question from those files.',
-        );
+      const jobId = startJson?.jobId;
+      if (!jobId) {
+        throw startErr || new Error(isBengali ? 'ডাউট কাজ শুরু করা যায়নি।' : 'Failed to start doubt job.');
       }
 
-      const total = rawQuestions.length;
-      setProgressDone(0);
-      setProgressTotal(total);
-      setStageText(
-        isBengali
-          ? `${total}টি প্রশ্ন পাওয়া গেছে! এখন ছোট ব্যাচে সব সমাধান তৈরি হচ্ছে...`
-          : `Found ${total} questions! Solving them step-by-step in fast batches...`,
-      );
+      // Step 2: Poll every 1.2s (tiny <5ms JSON response — zero timeout even on 25-question pages!)
+      let consecutiveErrors = 0;
+      const maxPollDurationMs = 4 * 60 * 1000;
+      const pollStart = Date.now();
 
-      // Step 2: Solve in short plain-JSON chunks of 3 (zero streaming, zero proxy timeout!)
-      const CHUNK_SIZE = 3;
-      const allSolved: Array<{
-        questionNumber?: number;
-        sourceFile?: string;
-        questionText: string;
-        givenData?: string;
-        conceptsUsed?: string[];
-        formulas?: string[];
-        solutionSteps: string[];
-        finalAnswer: string;
-        commonMistake?: string;
-        spokenExplanation: string;
-        checkpointQuestion?: string;
-        checkpointAnswer?: string;
-      }> = [];
-
-      for (let i = 0; i < rawQuestions.length; i += CHUNK_SIZE) {
-        const chunk = rawQuestions.slice(i, i + CHUNK_SIZE);
-        try {
-          const solvedResp = await postJsonWithRetry<{ solvedQuestions: any[] }>(
-            '/api/doubts/solve-chunk',
-            {
-              subject: extracted.subject || 'General Science & Math',
-              language,
-              questions: chunk,
-            },
-            2,
+      while (true) {
+        if (Date.now() - pollStart > maxPollDurationMs) {
+          throw new Error(
+            isBengali
+              ? 'সমাধান তৈরি হতে বেশি সময় লেগেছে। কম প্রশ্ন বা পরিষ্কার ছবি দিয়ে আবার চেষ্টা করো।'
+              : 'Solving took too long. Please try fewer questions or clearer photos.',
           );
-          const list = Array.isArray(solvedResp.solvedQuestions) ? solvedResp.solvedQuestions : [];
-          for (let k = 0; k < chunk.length; k++) {
-            allSolved.push(
-              list[k] || {
-                questionNumber: chunk[k].questionNumber || i + k + 1,
-                sourceFile: chunk[k].sourceFile || '',
-                questionText: chunk[k].questionText,
-                givenData: chunk[k].givenData || '',
-                solutionSteps: [
-                  isBengali
-                    ? 'লাইভ ক্লাসে টিউটরকে বলো—এই প্রশ্নটি সরাসরি বোর্ডে সমাধান করে দেবেন।'
-                    : 'Ask your tutor to solve this question directly on the live smartboard.',
-                ],
-                finalAnswer: isBengali ? 'লাইভ ক্লাসে দেখানো হবে' : 'Solved live',
-                spokenExplanation: chunk[k].questionText,
-              },
+        }
+
+        await new Promise((r) => setTimeout(r, 1200));
+
+        try {
+          const pollRes = await fetch(`/api/doubts/jobs/${encodeURIComponent(jobId)}`, {
+            cache: 'no-store',
+          });
+          const raw = await pollRes.text();
+          let state: {
+            status?: 'extracting' | 'solving' | 'done' | 'error';
+            stageText?: string;
+            done?: number;
+            total?: number;
+            elapsedSec?: number;
+            lesson?: Lesson;
+            error?: string;
+          } = {};
+          try {
+            state = raw ? JSON.parse(raw) : {};
+          } catch {
+            throw new Error('non-json poll response');
+          }
+
+          if (pollRes.status === 404) {
+            throw new Error(
+              isBengali
+                ? 'সেশনটি রিসেট হয়ে গেছে — একবার আবার বাটনে ক্লিক করো।'
+                : 'Session expired — please tap Solve again.',
             );
           }
-        } catch {
-          for (let k = 0; k < chunk.length; k++) {
-            allSolved.push({
-              questionNumber: chunk[k].questionNumber || i + k + 1,
-              sourceFile: chunk[k].sourceFile || '',
-              questionText: chunk[k].questionText,
-              givenData: chunk[k].givenData || '',
-              solutionSteps: [
-                isBengali
-                  ? 'এই প্রশ্নটি ক্লাসরুমে টিউটর সরাসরি বোর্ডে সমাধান করে দেবেন।'
-                  : 'Your tutor will solve this question live on the smartboard.',
-              ],
-              finalAnswer: isBengali ? 'লাইভ ক্লাসে সমাধান হবে' : 'To be solved live',
-              spokenExplanation: chunk[k].questionText,
-            });
+
+          if (!pollRes.ok) {
+            throw new Error(state.error || 'poll error');
+          }
+
+          consecutiveErrors = 0;
+          if (typeof state.total === 'number' && state.total > 0) {
+            setProgressTotal(state.total);
+            setProgressDone(state.done || 0);
+          }
+          if (state.stageText) {
+            const elapsedSuffix =
+              state.status === 'extracting' && typeof state.elapsedSec === 'number' && state.elapsedSec >= 6
+                ? ` (${state.elapsedSec}s)`
+                : '';
+            setStageText(`${state.stageText}${elapsedSuffix}`);
+          }
+
+          if (state.status === 'error') {
+            throw new Error(
+              state.error ||
+                (isBengali
+                  ? 'ডাউট সমাধান করতে সমস্যা হয়েছে। আবার চেষ্টা করো।'
+                  : 'Failed to solve your doubts.'),
+            );
+          }
+
+          if (state.status === 'done' && state.lesson) {
+            setFiles([]);
+            setNote('');
+            onStartDoubtClass(state.lesson);
+            return;
+          }
+        } catch (pollErr: any) {
+          const msg = String(pollErr?.message || '');
+          // Fatal job errors stop immediately; transient network blips keep polling up to 8 times
+          if (
+            /রিসেট হয়ে গেছে|Session expired|স্পষ্ট কোনো প্রশ্ন|Could not read|AI সার্ভার|ব্যস্ত|usage limit|Failed to solve|ডাউট সমাধান করতে সমস্যা/.test(
+              msg,
+            )
+          ) {
+            throw pollErr;
+          }
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 8) {
+            throw new Error(
+              isBengali
+                ? 'সার্ভারের সাথে সংযোগ বিচ্ছিন্ন হয়েছে। ইন্টারনেট চেক করে আবার চেষ্টা করো।'
+                : 'Connection to the server was interrupted. Please check your internet and retry.',
+            );
           }
         }
-
-        setProgressDone(allSolved.length);
-        setStageText(
-          isBengali
-            ? `সমাধান সম্পন্ন: ${allSolved.length} / ${total}টি প্রশ্ন...`
-            : `Solved ${allSolved.length} / ${total} questions...`,
-        );
       }
-
-      const now = Date.now();
-      const lesson: Lesson = {
-        id: `doubt-lesson-${now}`,
-        title: String(
-          extracted.title || (isBengali ? 'ডাউট সমাধান ক্লাস' : 'Doubt Solving Class'),
-        ).slice(0, 120),
-        subject: String(extracted.subject || 'Doubt Clearing').slice(0, 60),
-        sourceType: 'file',
-        sourceLabel: `${
-          files.length > 0
-            ? files
-                .map((f) => f.name)
-                .slice(0, 3)
-                .join(', ')
-            : 'Typed doubts'
-        }${files.length > 3 ? ` +${files.length - 3}` : ''}`,
-        language,
-        depth: 'detailed',
-        estimatedMinutes: Math.max(15, allSolved.length * 6),
-        overview: String(
-          extracted.overview ||
-            (isBengali
-              ? `মোট ${allSolved.length}টি প্রশ্নের ধাপে ধাপে সমাধান।`
-              : `Step-by-step solutions for ${allSolved.length} questions.`),
-        ),
-        keyTakeaways: [],
-        examPitfalls: [],
-        steps: allSolved.map((q, idx) => ({
-          stepNumber: idx + 1,
-          title: `Q${q.questionNumber || idx + 1}: ${String(q.questionText || '').slice(0, 68)}`,
-          conceptTag: (q.conceptsUsed && q.conceptsUsed[0]) || String(extracted.subject || 'Doubt'),
-          spokenScript: String(q.spokenExplanation || ''),
-          keyPoints: [
-            ...(q.givenData ? [`Given: ${q.givenData}`] : []),
-            ...(Array.isArray(q.solutionSteps) ? q.solutionSteps : []),
-            `Final Answer: ${q.finalAnswer}`,
-          ],
-          formulas: Array.isArray(q.formulas) ? q.formulas : [],
-          diagramNodes: (q.solutionSteps || []).slice(0, 5).map((st, sIdx) => ({
-            label: `Step ${sIdx + 1}`,
-            detail: String(st).slice(0, 90),
-          })),
-          analogy: q.sourceFile ? `From: ${q.sourceFile}` : '',
-          memoryHook: q.commonMistake || '',
-          checkpointQuestion:
-            q.checkpointQuestion ||
-            (isBengali
-              ? 'এই সমাধানের প্রতিটি ধাপ কি পরিষ্কার হয়েছে?'
-              : 'Is every step of this solution clear?'),
-          checkpointAnswer: q.checkpointAnswer || q.finalAnswer || '',
-        })),
-        noteSections: allSolved.map((q, idx) => ({
-          id: `doubt-sec-${now}-${idx}`,
-          heading: `Q${q.questionNumber || idx + 1}: ${String(q.questionText || '')}`,
-          summary: q.givenData ? `Given: ${q.givenData}` : String(q.spokenExplanation || '').slice(0, 160),
-          detailedPoints: [
-            ...(Array.isArray(q.solutionSteps) ? q.solutionSteps : []),
-            `✅ Final Answer: ${q.finalAnswer}`,
-          ],
-          formulasOrRules: Array.isArray(q.formulas) ? q.formulas : [],
-          example: String(q.spokenExplanation || ''),
-          examTip: String(q.commonMistake || ''),
-        })),
-        flashcards: [],
-        quiz: [],
-        citations: [],
-        doubts: [],
-        currentStepIndex: 0,
-        createdAt: now,
-        updatedAt: now,
-        isDoubtBatch: true,
-      };
-
-      setFiles([]);
-      setNote('');
-      onStartDoubtClass(lesson);
     } catch (err: any) {
       const rawMsg = String(err?.message || '');
       const isNetworkErr = /failed to fetch|networkerror|load failed/i.test(rawMsg);

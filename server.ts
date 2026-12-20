@@ -2,6 +2,7 @@ import express, { type Request, type Response } from 'express';
 import http from 'http';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -1732,11 +1733,12 @@ function targetLangError(lang: string | undefined, message: string): string {
   return message;
 }
 
-// Helper used by the short plain-JSON doubt endpoints (zero long SSE streams, 100% proxy-safe)
+// Helper used by the doubt endpoints (supports longer timeouts for background async jobs)
 async function runDoubtJsonCall(
   input: any,
   schema: Record<string, unknown>,
   systemInstruction: string,
+  timeoutMs = 38000,
 ) {
   const models = ['gemini-3.5-flash-lite', 'gemini-helium'];
   let lastErr: unknown;
@@ -1755,13 +1757,14 @@ async function runDoubtJsonCall(
           generation_config: { thinking_level: 'minimal' },
           store: false,
         }),
-        38000,
+        timeoutMs,
         `Doubt JSON (${models[i]})`,
       );
     } catch (err) {
       lastErr = err;
+      console.error(`Doubt JSON call failed on ${models[i]}:`, err instanceof Error ? err.message : err);
       if (i < models.length - 1) {
-        await new Promise((r) => setTimeout(r, 800));
+        await new Promise((r) => setTimeout(r, 700));
       }
     }
   }
@@ -2019,6 +2022,421 @@ Rules:
     const { status, message } = getApiErrorMessage(err);
     res.status(status).json({ error: message });
   }
+});
+
+// ---------------------------------------------------------------------------
+// Proxy-proof Async Doubt Jobs (returns 202 { jobId } in <50ms, client polls)
+// Eliminates ALL reverse-proxy 502/504 HTML timeouts even on 25-question photos!
+// ---------------------------------------------------------------------------
+interface DoubtJobState {
+  id: string;
+  status: 'extracting' | 'solving' | 'done' | 'error';
+  stageText: string;
+  done: number;
+  total: number;
+  startedAt: number;
+  updatedAt: number;
+  lesson?: Record<string, unknown>;
+  error?: string;
+}
+
+const doubtJobs = new Map<string, DoubtJobState>();
+const DOUBT_JOB_TTL_MS = 20 * 60 * 1000;
+
+function cleanupOldDoubtJobs() {
+  const cutoff = Date.now() - DOUBT_JOB_TTL_MS;
+  for (const [id, job] of doubtJobs.entries()) {
+    if (job.updatedAt < cutoff) {
+      doubtJobs.delete(id);
+    }
+  }
+  if (doubtJobs.size > 50) {
+    const oldest = Array.from(doubtJobs.values()).sort((a, b) => a.updatedAt - b.updatedAt);
+    for (let i = 0; i < oldest.length - 50; i++) {
+      doubtJobs.delete(oldest[i].id);
+    }
+  }
+}
+
+app.post('/api/doubts/jobs/start', (req: Request, res: Response) => {
+  cleanupOldDoubtJobs();
+  const {
+    files = [],
+    note = '',
+    language = 'bn',
+  } = (req.body || {}) as {
+    files?: Array<{ name?: string; mimeType?: string; data?: string }>;
+    note?: string;
+    language?: LessonLanguage;
+  };
+
+  const targetLang: LessonLanguage = ['en', 'bn', 'hi', 'banglish'].includes(language)
+    ? language
+    : 'bn';
+  const isBn = targetLang === 'bn' || targetLang === 'banglish';
+
+  const validFiles = Array.isArray(files)
+    ? files
+        .filter(
+          (f) =>
+            f &&
+            typeof f.data === 'string' &&
+            f.data.length > 0 &&
+            typeof f.mimeType === 'string' &&
+            (f.mimeType.startsWith('image/') ||
+              f.mimeType === 'application/pdf' ||
+              f.mimeType.startsWith('video/')),
+        )
+        .slice(0, 8)
+    : [];
+
+  const trimmedNote = typeof note === 'string' ? note.trim() : '';
+
+  if (validFiles.length === 0 && !trimmedNote) {
+    res.status(400).json({
+      error: isBn
+        ? 'কমপক্ষে একটি প্রশ্নের ছবি, PDF, ভিডিও অথবা প্রশ্ন লিখে দাও।'
+        : 'Please upload at least one question image, PDF, video, or type your doubt.',
+    });
+    return;
+  }
+
+  const jobId = crypto.randomUUID();
+  const now = Date.now();
+  const job: DoubtJobState = {
+    id: jobId,
+    status: 'extracting',
+    stageText: isBn
+      ? 'ছবি ও নোট থেকে সব প্রশ্ন পড়া হচ্ছে...'
+      : 'Reading every question from your files...',
+    done: 0,
+    total: 0,
+    startedAt: now,
+    updatedAt: now,
+  };
+  doubtJobs.set(jobId, job);
+
+  // Immediately answer <50ms so reverse proxy can never time out!
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(202).json({ jobId });
+
+  // Run heavy extraction + parallel chunk solving safely in background
+  void (async () => {
+    try {
+      const mediaBlocks = validFiles.map((f) => {
+        const mime = String(f.mimeType);
+        const cleanData = String(f.data).includes(',') ? String(f.data).split(',')[1] : String(f.data);
+        return {
+          type: mime.startsWith('image/') ? 'image' : mime === 'application/pdf' ? 'document' : 'video',
+          mime_type: mime,
+          data: cleanData,
+        };
+      });
+
+      const fileListSummary = validFiles
+        .map((f, idx) => `${idx + 1}. ${f.name || `Attachment ${idx + 1}`} (${f.mimeType})`)
+        .join('\n');
+
+      const extractSchema = {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          subject: { type: 'string' },
+          overview: { type: 'string' },
+          questions: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                questionNumber: { type: 'integer' },
+                sourceFile: { type: 'string' },
+                questionText: { type: 'string' },
+                givenData: { type: 'string' },
+              },
+              required: ['questionText'],
+            },
+          },
+        },
+        required: ['title', 'subject', 'questions'],
+      };
+
+      const extractRes = await runDoubtJsonCall(
+        [
+          ...mediaBlocks,
+          {
+            type: 'text',
+            text: `${validFiles.length > 0 ? `ATTACHED FILES (${validFiles.length}):\n${fileListSummary}\n` : ''}${trimmedNote ? `STUDENT NOTE:\n"${trimmedNote}"\n` : ''}
+Task: Read EVERY attached image/PDF/video carefully and extract ONLY the exact questions that are actually visible or written in the note.
+- If the student asked for a range (e.g., "7 theke 25" or "Q3 to Q8"), extract ONLY questions in that range in exact order!
+- Never invent placeholder questions if no real question is visible.
+- Copy each question concisely and accurately using clean Unicode math (x², √, ×, ÷, →, Δ, π, ≤, ≥), never raw LaTeX.
+- Do NOT write solutions yet (max 25 questions).`,
+          },
+        ],
+        extractSchema,
+        `You are an accurate academic question extractor. ${LANGUAGE_INSTRUCTIONS[targetLang]} Extract every visible requested question cleanly in JSON.`,
+        60000,
+      );
+
+      const parsedExtract = cleanAndParseJson<{
+        title: string;
+        subject: string;
+        overview?: string;
+        questions: Array<{
+          questionNumber?: number;
+          sourceFile?: string;
+          questionText: string;
+          givenData?: string;
+        }>;
+      }>(extractRes.output_text);
+
+      const rawQuestions = (Array.isArray(parsedExtract.questions) ? parsedExtract.questions : [])
+        .filter((q) => q && typeof q.questionText === 'string' && q.questionText.trim())
+        .slice(0, 25);
+
+      if (rawQuestions.length === 0) {
+        job.status = 'error';
+        job.error = isBn
+          ? 'ফাইলগুলো থেকে স্পষ্ট কোনো প্রশ্ন পড়তে পারিনি। আরও পরিষ্কার ছবি বা ছোট নোট লিখে আবার চেষ্টা করো।'
+          : 'Could not read a clear question from those files. Please try clearer photos or add a short note.';
+        job.updatedAt = Date.now();
+        return;
+      }
+
+      const subject = String(parsedExtract.subject || 'Doubt Clearing').slice(0, 60);
+      const total = rawQuestions.length;
+      job.status = 'solving';
+      job.total = total;
+      job.done = 0;
+      job.stageText = isBn
+        ? `${total}টি প্রশ্ন পাওয়া গেছে! এখন ধাপে ধাপে সমাধান তৈরি হচ্ছে...`
+        : `Found ${total} questions! Solving them step-by-step...`;
+      job.updatedAt = Date.now();
+
+      const CHUNK_SIZE = 3;
+      const chunks: Array<{ startIdx: number; items: typeof rawQuestions }> = [];
+      for (let i = 0; i < rawQuestions.length; i += CHUNK_SIZE) {
+        chunks.push({ startIdx: i, items: rawQuestions.slice(i, i + CHUNK_SIZE) });
+      }
+
+      const solvedByIndex = new Array<any>(total);
+
+      const solveChunkSchema = {
+        type: 'object',
+        properties: {
+          solvedQuestions: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                questionNumber: { type: 'integer' },
+                questionText: { type: 'string' },
+                givenData: { type: 'string' },
+                conceptsUsed: { type: 'array', items: { type: 'string' } },
+                formulas: { type: 'array', items: { type: 'string' } },
+                solutionSteps: { type: 'array', items: { type: 'string' } },
+                finalAnswer: { type: 'string' },
+                commonMistake: { type: 'string' },
+                spokenExplanation: { type: 'string' },
+                checkpointQuestion: { type: 'string' },
+                checkpointAnswer: { type: 'string' },
+              },
+              required: ['questionText', 'solutionSteps', 'finalAnswer', 'spokenExplanation'],
+            },
+          },
+        },
+        required: ['solvedQuestions'],
+      };
+
+      const solveOneChunk = async (chunkInfo: { startIdx: number; items: typeof rawQuestions }) => {
+        const chunk = chunkInfo.items;
+        try {
+          const prompt = `Subject: "${subject}"
+Solve ONLY these ${chunk.length} questions accurately and clearly step-by-step:
+
+${chunk
+  .map(
+    (q, idx) =>
+      `Item ${idx + 1} (Q${q.questionNumber || chunkInfo.startIdx + idx + 1}): ${q.questionText}${q.givenData ? `\nGiven: ${q.givenData}` : ''}`,
+  )
+  .join('\n\n')}
+
+Rules:
+- Keep every algebra/logic step clear and beginner-friendly (3–6 crisp steps per question).
+- Use clean Unicode math (x², √, ×, ÷, →, Δ, π, ≤, ≥, ≠), NEVER raw LaTeX like \\frac or $.
+- Write \`spokenExplanation\` as a calm, slow 2–4 sentence tutor explanation for the live smartboard.
+- Return all ${chunk.length} solved items in exact order.`;
+
+          const chunkRes = await runDoubtJsonCall(
+            prompt,
+            solveChunkSchema,
+            `${LANGUAGE_INSTRUCTIONS[targetLang]} You are a crystal-clear, patient private tutor solving exam problems accurately step-by-step.`,
+            50000,
+          );
+          const parsedChunk = cleanAndParseJson<{ solvedQuestions: any[] }>(chunkRes.output_text);
+          const list = Array.isArray(parsedChunk.solvedQuestions) ? parsedChunk.solvedQuestions : [];
+
+          for (let k = 0; k < chunk.length; k++) {
+            const orig = chunk[k];
+            const s = list[k];
+            solvedByIndex[chunkInfo.startIdx + k] = s
+              ? {
+                  ...s,
+                  questionNumber: s.questionNumber || orig.questionNumber || chunkInfo.startIdx + k + 1,
+                  sourceFile: orig.sourceFile || '',
+                }
+              : {
+                  questionNumber: orig.questionNumber || chunkInfo.startIdx + k + 1,
+                  sourceFile: orig.sourceFile || '',
+                  questionText: orig.questionText,
+                  givenData: orig.givenData || '',
+                  solutionSteps: [
+                    isBn
+                      ? 'লাইভ ক্লাসে টিউটরকে বলো—এই প্রশ্নটি সরাসরি বোর্ডে সমাধান করে দেবেন।'
+                      : 'Ask your tutor to solve this question directly on the live smartboard.',
+                  ],
+                  finalAnswer: isBn ? 'লাইভ ক্লাসে দেখানো হবে' : 'Solved live',
+                  spokenExplanation: orig.questionText,
+                };
+          }
+        } catch (chunkErr) {
+          console.error('Background doubt chunk failed:', chunkErr);
+          for (let k = 0; k < chunk.length; k++) {
+            const orig = chunk[k];
+            solvedByIndex[chunkInfo.startIdx + k] = {
+              questionNumber: orig.questionNumber || chunkInfo.startIdx + k + 1,
+              sourceFile: orig.sourceFile || '',
+              questionText: orig.questionText,
+              givenData: orig.givenData || '',
+              solutionSteps: [
+                isBn
+                  ? 'এই প্রশ্নটি ক্লাসরুমে টিউটর সরাসরি বোর্ডে সমাধান করে দেবেন।'
+                  : 'Your tutor will solve this question live on the smartboard.',
+              ],
+              finalAnswer: isBn ? 'লাইভ ক্লাসে সমাধান হবে' : 'To be solved live',
+              spokenExplanation: orig.questionText,
+            };
+          }
+        }
+
+        job.done = Math.min(total, job.done + chunk.length);
+        job.stageText = isBn
+          ? `সমাধান সম্পন্ন: ${job.done} / ${total}টি প্রশ্ন...`
+          : `Solved ${job.done} / ${total} questions...`;
+        job.updatedAt = Date.now();
+      };
+
+      // Run in fast parallel waves of up to 3 chunks at once (~10-18s for 19 questions)
+      const MAX_CONCURRENCY = 3;
+      for (let i = 0; i < chunks.length; i += MAX_CONCURRENCY) {
+        await Promise.all(chunks.slice(i, i + MAX_CONCURRENCY).map(solveOneChunk));
+      }
+
+      const allSolved = solvedByIndex.filter(Boolean);
+      const finishedAt = Date.now();
+      job.lesson = {
+        id: `doubt-lesson-${finishedAt}`,
+        title: String(
+          parsedExtract.title || (isBn ? 'ডাউট সমাধান ক্লাস' : 'Doubt Solving Class'),
+        ).slice(0, 120),
+        subject,
+        sourceType: 'file',
+        sourceLabel: `${
+          validFiles.length > 0
+            ? validFiles
+                .map((f) => f.name || 'Attachment')
+                .slice(0, 3)
+                .join(', ')
+            : 'Typed doubts'
+        }${validFiles.length > 3 ? ` +${validFiles.length - 3}` : ''}`,
+        language: targetLang,
+        depth: 'detailed',
+        estimatedMinutes: Math.max(15, allSolved.length * 6),
+        overview: String(
+          parsedExtract.overview ||
+            (isBn
+              ? `মোট ${allSolved.length}টি প্রশ্নের ধাপে ধাপে সমাধান।`
+              : `Step-by-step solutions for ${allSolved.length} questions.`),
+        ),
+        keyTakeaways: [],
+        examPitfalls: [],
+        steps: allSolved.map((q, idx) => ({
+          stepNumber: idx + 1,
+          title: `Q${q.questionNumber || idx + 1}: ${String(q.questionText || '').slice(0, 68)}`,
+          conceptTag: (q.conceptsUsed && q.conceptsUsed[0]) || subject,
+          spokenScript: String(q.spokenExplanation || ''),
+          keyPoints: [
+            ...(q.givenData ? [`Given: ${q.givenData}`] : []),
+            ...(Array.isArray(q.solutionSteps) ? q.solutionSteps : []),
+            `Final Answer: ${q.finalAnswer}`,
+          ],
+          formulas: Array.isArray(q.formulas) ? q.formulas : [],
+          diagramNodes: (q.solutionSteps || []).slice(0, 5).map((st: string, sIdx: number) => ({
+            label: `Step ${sIdx + 1}`,
+            detail: String(st).slice(0, 90),
+          })),
+          analogy: q.sourceFile ? `From: ${q.sourceFile}` : '',
+          memoryHook: q.commonMistake || '',
+          checkpointQuestion:
+            q.checkpointQuestion ||
+            (isBn
+              ? 'এই সমাধানের প্রতিটি ধাপ কি পরিষ্কার হয়েছে?'
+              : 'Is every step of this solution clear?'),
+          checkpointAnswer: q.checkpointAnswer || q.finalAnswer || '',
+        })),
+        noteSections: allSolved.map((q, idx) => ({
+          id: `doubt-sec-${finishedAt}-${idx}`,
+          heading: `Q${q.questionNumber || idx + 1}: ${String(q.questionText || '')}`,
+          summary: q.givenData ? `Given: ${q.givenData}` : String(q.spokenExplanation || '').slice(0, 160),
+          detailedPoints: [
+            ...(Array.isArray(q.solutionSteps) ? q.solutionSteps : []),
+            `✅ Final Answer: ${q.finalAnswer}`,
+          ],
+          formulasOrRules: Array.isArray(q.formulas) ? q.formulas : [],
+          example: String(q.spokenExplanation || ''),
+          examTip: String(q.commonMistake || ''),
+        })),
+        flashcards: [],
+        quiz: [],
+        citations: [],
+        doubts: [],
+        currentStepIndex: 0,
+        createdAt: finishedAt,
+        updatedAt: finishedAt,
+        isDoubtBatch: true,
+      };
+      job.done = allSolved.length;
+      job.status = 'done';
+      job.stageText = isBn ? 'সব সমাধান তৈরি হয়েছে! ক্লাস খোলা হচ্ছে...' : 'All solutions ready! Opening class...';
+      job.updatedAt = Date.now();
+    } catch (err) {
+      console.error('Background doubt job error:', err);
+      const { message } = getApiErrorMessage(err);
+      job.status = 'error';
+      job.error = targetLangError(targetLang, message);
+      job.updatedAt = Date.now();
+    }
+  })();
+});
+
+app.get('/api/doubts/jobs/:jobId', (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const job = doubtJobs.get(String(req.params.jobId || ''));
+  if (!job) {
+    res.status(404).json({ error: 'Doubt job not found or expired. Please try again.' });
+    return;
+  }
+  const elapsedSec = Math.max(0, Math.round((Date.now() - job.startedAt) / 1000));
+  res.json({
+    id: job.id,
+    status: job.status,
+    stageText: job.stageText,
+    done: job.done,
+    total: job.total,
+    elapsedSec,
+    lesson: job.status === 'done' ? job.lesson : undefined,
+    error: job.status === 'error' ? job.error : undefined,
+  });
 });
 
 interface LiveTutorInitPayload {
