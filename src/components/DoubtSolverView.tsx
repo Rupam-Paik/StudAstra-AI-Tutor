@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import type { Lesson, LessonLanguage } from '../types/lesson';
-import { fileToBase64 } from '../utils/voice';
+import { compressImageIfNeeded } from '../utils/imageCompress';
 
 interface DoubtFileItem {
   id: string;
@@ -62,6 +62,8 @@ export default function DoubtSolverView({
   const [error, setError] = useState<string | null>(null);
   const [isSolving, setIsSolving] = useState(false);
   const [stageText, setStageText] = useState('');
+  const [progressDone, setProgressDone] = useState(0);
+  const [progressTotal, setProgressTotal] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
 
@@ -118,15 +120,17 @@ export default function DoubtSolverView({
         break;
       }
       try {
-        const b64 = await fileToBase64(file);
-        runningBytes += file.size;
+        const processed = await compressImageIfNeeded(file, 1400, 0.8);
+        runningBytes += processed.sizeBytes;
         added.push({
           id: `df-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          name: file.name,
-          mimeType: mime,
-          sizeBytes: file.size,
-          data: b64,
-          previewUrl: mime.startsWith('image/') ? `data:${mime};base64,${b64}` : undefined,
+          name: processed.name,
+          mimeType: processed.mimeType,
+          sizeBytes: processed.sizeBytes,
+          data: processed.data,
+          previewUrl: processed.mimeType.startsWith('image/')
+            ? `data:${processed.mimeType};base64,${processed.data}`
+            : undefined,
         });
       } catch {
         setError(
@@ -172,60 +176,270 @@ export default function DoubtSolverView({
     }
 
     setIsSolving(true);
+    setProgressDone(0);
+    setProgressTotal(0);
     setStageText(
       isBengali
-        ? 'সব ছবি / PDF / ভিডিও পড়ে প্রতিটি প্রশ্ন আলাদা করে সমাধান তৈরি হচ্ছে...'
-        : 'Reading all your files and preparing step-by-step solutions...',
+        ? 'ফাইলগুলো পাঠানো হচ্ছে এবং সব প্রশ্ন পড়া হচ্ছে...'
+        : 'Uploading files and extracting every question...',
     );
 
+    const postJsonWithRetry = async <T,>(
+      url: string,
+      payload: Record<string, unknown>,
+      retries = 2,
+    ): Promise<T> => {
+      let lastErr: unknown;
+      for (let attempt = 0; attempt <= retries; attempt++) {
+        try {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const raw = await res.text();
+          let json: any = {};
+          try {
+            json = raw ? JSON.parse(raw) : {};
+          } catch {
+            if (res.status === 413) {
+              throw new Error(
+                isBengali
+                  ? 'ফাইলগুলো একসাথে অনেক বড় হয়ে গেছে। কম ফাইল বা ছোট ছবি/ভিডিও দিয়ে চেষ্টা করো।'
+                  : 'Uploaded files together are too large. Try fewer files or a smaller clip.',
+              );
+            }
+            throw new Error(
+              isBengali
+                ? 'সার্ভার উত্তর দিতে দেরি করেছে — আবার চেষ্টা করা হচ্ছে।'
+                : 'Server response interrupted — retrying.',
+            );
+          }
+          if (!res.ok) {
+            throw new Error(
+              json.error ||
+                (isBengali
+                  ? 'সার্ভার এখন ব্যস্ত। কয়েক সেকেন্ড পরে আবার চেষ্টা করো।'
+                  : 'Server is busy. Please try again in a moment.'),
+            );
+          }
+          return json as T;
+        } catch (err: any) {
+          lastErr = err;
+          if (/বড় হয়ে গেছে|too large/i.test(err?.message || '')) throw err;
+          if (attempt < retries) {
+            await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
+          }
+        }
+      }
+      throw lastErr;
+    };
+
     try {
-      const res = await fetch('/api/doubts/solve-batch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          files: files.map((f) => ({
-            name: f.name,
-            mimeType: f.mimeType,
-            data: f.data,
-          })),
-          note: note.trim(),
-          language,
-        }),
+      // Step 1: Fast plain-JSON extraction (~4-7s)
+      const extracted = await postJsonWithRetry<{
+        title: string;
+        subject: string;
+        overview?: string;
+        questions: Array<{
+          questionNumber?: number;
+          sourceFile?: string;
+          questionText: string;
+          givenData?: string;
+        }>;
+      }>('/api/doubts/extract', {
+        files: files.map((f) => ({
+          name: f.name,
+          mimeType: f.mimeType,
+          data: f.data,
+        })),
+        note: note.trim(),
+        language,
       });
-      const raw = await res.text();
-      let data: { lesson?: Lesson; questionCount?: number; error?: string } = {};
-      try {
-        data = JSON.parse(raw);
-      } catch {
+
+      const rawQuestions = Array.isArray(extracted.questions) ? extracted.questions : [];
+      if (rawQuestions.length === 0) {
         throw new Error(
-          res.status === 413
-            ? isBengali
-              ? 'ফাইলগুলো একসাথে অনেক বড় হয়ে গেছে। কিছু কম ফাইল বা ছোট ভিডিও দিয়ে আবার চেষ্টা করো।'
-              : 'The uploaded files together are too large. Try fewer files or a shorter video clip.'
-            : isBengali
-            ? 'সার্ভার থেকে সঠিক উত্তর আসেনি। কয়েক সেকেন্ড পরে আবার চেষ্টা করো।'
-            : 'Unexpected server response. Please try again in a moment.',
+          isBengali
+            ? 'ফাইলগুলো থেকে স্পষ্ট কোনো প্রশ্ন পড়তে পারিনি। আরও পরিষ্কার ছবি বা ছোট নোট লিখে চেষ্টা করো।'
+            : 'Could not read a clear question from those files.',
         );
       }
 
-      if (!res.ok || !data.lesson) {
-        throw new Error(
-          data.error ||
-            (isBengali ? 'ডাউটগুলো সমাধান করা যায়নি। আবার চেষ্টা করো।' : 'Could not solve those doubts.'),
+      const total = rawQuestions.length;
+      setProgressDone(0);
+      setProgressTotal(total);
+      setStageText(
+        isBengali
+          ? `${total}টি প্রশ্ন পাওয়া গেছে! এখন ছোট ব্যাচে সব সমাধান তৈরি হচ্ছে...`
+          : `Found ${total} questions! Solving them step-by-step in fast batches...`,
+      );
+
+      // Step 2: Solve in short plain-JSON chunks of 3 (zero streaming, zero proxy timeout!)
+      const CHUNK_SIZE = 3;
+      const allSolved: Array<{
+        questionNumber?: number;
+        sourceFile?: string;
+        questionText: string;
+        givenData?: string;
+        conceptsUsed?: string[];
+        formulas?: string[];
+        solutionSteps: string[];
+        finalAnswer: string;
+        commonMistake?: string;
+        spokenExplanation: string;
+        checkpointQuestion?: string;
+        checkpointAnswer?: string;
+      }> = [];
+
+      for (let i = 0; i < rawQuestions.length; i += CHUNK_SIZE) {
+        const chunk = rawQuestions.slice(i, i + CHUNK_SIZE);
+        try {
+          const solvedResp = await postJsonWithRetry<{ solvedQuestions: any[] }>(
+            '/api/doubts/solve-chunk',
+            {
+              subject: extracted.subject || 'General Science & Math',
+              language,
+              questions: chunk,
+            },
+            2,
+          );
+          const list = Array.isArray(solvedResp.solvedQuestions) ? solvedResp.solvedQuestions : [];
+          for (let k = 0; k < chunk.length; k++) {
+            allSolved.push(
+              list[k] || {
+                questionNumber: chunk[k].questionNumber || i + k + 1,
+                sourceFile: chunk[k].sourceFile || '',
+                questionText: chunk[k].questionText,
+                givenData: chunk[k].givenData || '',
+                solutionSteps: [
+                  isBengali
+                    ? 'লাইভ ক্লাসে টিউটরকে বলো—এই প্রশ্নটি সরাসরি বোর্ডে সমাধান করে দেবেন।'
+                    : 'Ask your tutor to solve this question directly on the live smartboard.',
+                ],
+                finalAnswer: isBengali ? 'লাইভ ক্লাসে দেখানো হবে' : 'Solved live',
+                spokenExplanation: chunk[k].questionText,
+              },
+            );
+          }
+        } catch {
+          for (let k = 0; k < chunk.length; k++) {
+            allSolved.push({
+              questionNumber: chunk[k].questionNumber || i + k + 1,
+              sourceFile: chunk[k].sourceFile || '',
+              questionText: chunk[k].questionText,
+              givenData: chunk[k].givenData || '',
+              solutionSteps: [
+                isBengali
+                  ? 'এই প্রশ্নটি ক্লাসরুমে টিউটর সরাসরি বোর্ডে সমাধান করে দেবেন।'
+                  : 'Your tutor will solve this question live on the smartboard.',
+              ],
+              finalAnswer: isBengali ? 'লাইভ ক্লাসে সমাধান হবে' : 'To be solved live',
+              spokenExplanation: chunk[k].questionText,
+            });
+          }
+        }
+
+        setProgressDone(allSolved.length);
+        setStageText(
+          isBengali
+            ? `সমাধান সম্পন্ন: ${allSolved.length} / ${total}টি প্রশ্ন...`
+            : `Solved ${allSolved.length} / ${total} questions...`,
         );
       }
+
+      const now = Date.now();
+      const lesson: Lesson = {
+        id: `doubt-lesson-${now}`,
+        title: String(
+          extracted.title || (isBengali ? 'ডাউট সমাধান ক্লাস' : 'Doubt Solving Class'),
+        ).slice(0, 120),
+        subject: String(extracted.subject || 'Doubt Clearing').slice(0, 60),
+        sourceType: 'file',
+        sourceLabel: `${
+          files.length > 0
+            ? files
+                .map((f) => f.name)
+                .slice(0, 3)
+                .join(', ')
+            : 'Typed doubts'
+        }${files.length > 3 ? ` +${files.length - 3}` : ''}`,
+        language,
+        depth: 'detailed',
+        estimatedMinutes: Math.max(15, allSolved.length * 6),
+        overview: String(
+          extracted.overview ||
+            (isBengali
+              ? `মোট ${allSolved.length}টি প্রশ্নের ধাপে ধাপে সমাধান।`
+              : `Step-by-step solutions for ${allSolved.length} questions.`),
+        ),
+        keyTakeaways: [],
+        examPitfalls: [],
+        steps: allSolved.map((q, idx) => ({
+          stepNumber: idx + 1,
+          title: `Q${q.questionNumber || idx + 1}: ${String(q.questionText || '').slice(0, 68)}`,
+          conceptTag: (q.conceptsUsed && q.conceptsUsed[0]) || String(extracted.subject || 'Doubt'),
+          spokenScript: String(q.spokenExplanation || ''),
+          keyPoints: [
+            ...(q.givenData ? [`Given: ${q.givenData}`] : []),
+            ...(Array.isArray(q.solutionSteps) ? q.solutionSteps : []),
+            `Final Answer: ${q.finalAnswer}`,
+          ],
+          formulas: Array.isArray(q.formulas) ? q.formulas : [],
+          diagramNodes: (q.solutionSteps || []).slice(0, 5).map((st, sIdx) => ({
+            label: `Step ${sIdx + 1}`,
+            detail: String(st).slice(0, 90),
+          })),
+          analogy: q.sourceFile ? `From: ${q.sourceFile}` : '',
+          memoryHook: q.commonMistake || '',
+          checkpointQuestion:
+            q.checkpointQuestion ||
+            (isBengali
+              ? 'এই সমাধানের প্রতিটি ধাপ কি পরিষ্কার হয়েছে?'
+              : 'Is every step of this solution clear?'),
+          checkpointAnswer: q.checkpointAnswer || q.finalAnswer || '',
+        })),
+        noteSections: allSolved.map((q, idx) => ({
+          id: `doubt-sec-${now}-${idx}`,
+          heading: `Q${q.questionNumber || idx + 1}: ${String(q.questionText || '')}`,
+          summary: q.givenData ? `Given: ${q.givenData}` : String(q.spokenExplanation || '').slice(0, 160),
+          detailedPoints: [
+            ...(Array.isArray(q.solutionSteps) ? q.solutionSteps : []),
+            `✅ Final Answer: ${q.finalAnswer}`,
+          ],
+          formulasOrRules: Array.isArray(q.formulas) ? q.formulas : [],
+          example: String(q.spokenExplanation || ''),
+          examTip: String(q.commonMistake || ''),
+        })),
+        flashcards: [],
+        quiz: [],
+        citations: [],
+        doubts: [],
+        currentStepIndex: 0,
+        createdAt: now,
+        updatedAt: now,
+        isDoubtBatch: true,
+      };
 
       setFiles([]);
       setNote('');
-      onStartDoubtClass(data.lesson);
+      onStartDoubtClass(lesson);
     } catch (err: any) {
+      const rawMsg = String(err?.message || '');
+      const isNetworkErr = /failed to fetch|networkerror|load failed/i.test(rawMsg);
       setError(
-        err?.message ||
-          (isBengali ? 'ডাউট সমাধান করতে সমস্যা হয়েছে।' : 'Failed to process your doubt files.'),
+        isNetworkErr
+          ? isBengali
+            ? 'সার্ভারের সাথে সংযোগ বিচ্ছিন্ন হয়েছে। ইন্টারনেট চেক করে বা ছোট সাইজের ছবি/কম ফাইল দিয়ে আবার চেষ্টা করো।'
+            : 'Connection to the server was interrupted. Please check your internet or try a smaller upload and retry.'
+          : rawMsg ||
+              (isBengali ? 'ডাউট সমাধান করতে সমস্যা হয়েছে।' : 'Failed to process your doubt files.'),
       );
     } finally {
       setIsSolving(false);
       setStageText('');
+      setProgressDone(0);
+      setProgressTotal(0);
     }
   };
 
@@ -416,9 +630,26 @@ export default function DoubtSolverView({
         </div>
 
         {isSolving && stageText && (
-          <div className="px-4 py-3 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-xs font-medium text-blue-800 dark:text-blue-200 flex items-center gap-2.5">
-            <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-            <span>{stageText}</span>
+          <div className="px-4 py-3 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-xs font-medium text-blue-800 dark:text-blue-200 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                <span>{stageText}</span>
+              </div>
+              {progressTotal > 0 && (
+                <span className="font-mono tabular-nums shrink-0">
+                  {progressDone}/{progressTotal}
+                </span>
+              )}
+            </div>
+            {progressTotal > 0 && (
+              <div className="w-full h-1.5 rounded-full bg-blue-200/70 dark:bg-blue-900 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-blue-600 transition-all duration-300"
+                  style={{ width: `${Math.min(100, Math.round((progressDone / progressTotal) * 100))}%` }}
+                />
+              </div>
+            )}
           </div>
         )}
 

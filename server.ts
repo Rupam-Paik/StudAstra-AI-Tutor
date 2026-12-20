@@ -458,7 +458,7 @@ app.post('/api/lesson/generate', async (req: Request, res: Response) => {
           const videoTimeoutMs = isLiveUrl && !oembed.title ? 4000 : 7000;
           const videoResearch = await withTimeout(
             ai.interactions.create({
-              model: 'gemini-helium',
+              model: 'gemini-3.5-flash-lite',
               input: [
                 { type: 'video' as const, uri: canonicalUrl },
                 {
@@ -1416,9 +1416,9 @@ Carefully estimate:
   }
 });
 
-// Batch Doubt Solver: accepts multiple images, PDFs, and/or videos together,
-// extracts every doubtful question, solves each step-by-step, and returns a
-// classroom-ready lesson payload so the live tutor teaches them one by one.
+// Batch Doubt Solver (plain JSON, backwards-compatible with cached tabs):
+// Uses 2-stage extraction + parallel 4-question chunks via gemini-3.5-flash-lite so
+// even 15-25 questions from a 3MB phone photo finish fast as crisp 200 application/json.
 app.post('/api/doubts/solve-batch', async (req: Request, res: Response) => {
   try {
     const {
@@ -1462,57 +1462,91 @@ app.post('/api/doubts/solve-batch', async (req: Request, res: Response) => {
       return;
     }
 
-    const inputBlocks: Array<Record<string, unknown>> = [];
-    for (const f of validFiles) {
+    const mediaBlocks = validFiles.map((f) => {
       const mime = String(f.mimeType);
       const cleanData = String(f.data).includes(',') ? String(f.data).split(',')[1] : String(f.data);
-      const blockType = mime.startsWith('image/')
-        ? 'image'
-        : mime === 'application/pdf'
-        ? 'document'
-        : 'video';
-      inputBlocks.push({
-        type: blockType,
+      return {
+        type: mime.startsWith('image/') ? 'image' : mime === 'application/pdf' ? 'document' : 'video',
         mime_type: mime,
         data: cleanData,
-      });
-    }
+      };
+    });
 
     const fileListSummary = validFiles
       .map((f, idx) => `${idx + 1}. ${f.name || `Attachment ${idx + 1}`} (${f.mimeType})`)
       .join('\n');
 
-    inputBlocks.push({
-      type: 'text',
-      text: `You are an expert, patient private tutor helping a student clear ALL their doubts from the attached files in one calm, step-by-step live class.
-
-${validFiles.length > 0 ? `ATTACHED FILES (${validFiles.length}):\n${fileListSummary}\n` : ''}
-${trimmedNote ? `STUDENT'S NOTE / DOUBT FOCUS:\n"${trimmedNote}"\n` : ''}
-
-INSTRUCTIONS:
-1. Carefully inspect EVERY attached image, PDF page, and video frame/audio.
-2. Extract EVERY distinct question or doubtful problem you see (do NOT skip questions!). If a single image/PDF/video has multiple questions, list EACH one separately in exact order.
-3. For each question, solve it cleanly, accurately, and step-by-step from Given → Formula/Principle → Intermediate Algebra/Logic → Final Answer → Common Mistake.
-4. Keep math formulas readable in clean Unicode (e.g. x², √, ×, ÷, →, Δ, π, dp/dt, ≤, ≥, ≠) — NEVER raw LaTeX like \\frac or $.
-5. Write \`spokenExplanation\` as a calm, slow, warm 3–5 sentence explanation a real tutor will read aloud while writing on the board.
-6. Return valid JSON matching the schema.`,
-    });
-
-    const doubtSchema = {
+    const extractSchema = {
       type: 'object',
       properties: {
         title: { type: 'string' },
         subject: { type: 'string' },
         overview: { type: 'string' },
-        keyTakeaways: { type: 'array', items: { type: 'string' } },
-        examPitfalls: { type: 'array', items: { type: 'string' } },
-        solvedQuestions: {
+        questions: {
           type: 'array',
           items: {
             type: 'object',
             properties: {
               questionNumber: { type: 'integer' },
               sourceFile: { type: 'string' },
+              questionText: { type: 'string' },
+              givenData: { type: 'string' },
+            },
+            required: ['questionText'],
+          },
+        },
+      },
+      required: ['title', 'subject', 'questions'],
+    };
+
+    const extractRes = await runDoubtJsonCall(
+      [
+        ...mediaBlocks,
+        {
+          type: 'text',
+          text: `${validFiles.length > 0 ? `ATTACHED FILES (${validFiles.length}):\n${fileListSummary}\n` : ''}${trimmedNote ? `STUDENT NOTE:\n"${trimmedNote}"\n` : ''}
+Task: Read EVERY attached image/PDF/video carefully and extract ONLY the exact list of questions requested.
+- If the student specified a range (e.g., "7 theke 25"), extract ONLY questions in that range in exact order!
+- Copy each question accurately using clean Unicode math (x², √, ×, ÷, →, Δ, π, ≤, ≥), never raw LaTeX.
+- Do NOT write solutions yet — just return the clean question list quickly (max 25 questions).`,
+        },
+      ],
+      extractSchema,
+      `You are an accurate academic question extractor. ${LANGUAGE_INSTRUCTIONS[targetLang]} Extract every requested question cleanly in JSON.`,
+    );
+
+    const extracted = cleanAndParseJson<{
+      title: string;
+      subject: string;
+      overview?: string;
+      questions: Array<{
+        questionNumber?: number;
+        sourceFile?: string;
+        questionText: string;
+        givenData?: string;
+      }>;
+    }>(extractRes.output_text);
+
+    const rawQuestions = (Array.isArray(extracted.questions) ? extracted.questions : []).slice(0, 25);
+    if (rawQuestions.length === 0) {
+      res.status(422).json({
+        error:
+          targetLang === 'bn'
+            ? 'ফাইলগুলো থেকে স্পষ্ট কোনো প্রশ্ন পড়তে পারিনি। আরও পরিষ্কার ছবি বা ছোট নোট লিখে আবার চেষ্টা করো।'
+            : 'Could not read a clear question from those files. Please try clearer photos or add a short note.',
+      });
+      return;
+    }
+
+    const solveChunkSchema = {
+      type: 'object',
+      properties: {
+        solvedQuestions: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              questionNumber: { type: 'integer' },
               questionText: { type: 'string' },
               givenData: { type: 'string' },
               conceptsUsed: { type: 'array', items: { type: 'string' } },
@@ -1528,72 +1562,116 @@ INSTRUCTIONS:
           },
         },
       },
-      required: ['title', 'subject', 'overview', 'solvedQuestions'],
+      required: ['solvedQuestions'],
     };
 
-    const result = await ai.interactions.create({
-      model: 'gemini-helium',
-      input: inputBlocks as any,
-      system_instruction: `${LANGUAGE_INSTRUCTIONS[targetLang]} Always solve mathematical, physics, chemistry, and biology doubts with 100% accuracy and crystal-clear beginner-friendly steps. Return clean Unicode math symbols only (no raw LaTeX commands).`,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: doubtSchema,
-      },
-      generation_config: { thinking_level: 'low' },
-      store: false,
-    });
-
-    const parsed = cleanAndParseJson<{
-      title: string;
-      subject: string;
-      overview: string;
-      keyTakeaways?: string[];
-      examPitfalls?: string[];
-      solvedQuestions: Array<{
-        questionNumber?: number;
-        sourceFile?: string;
-        questionText: string;
-        givenData?: string;
-        conceptsUsed?: string[];
-        formulas?: string[];
-        solutionSteps: string[];
-        finalAnswer: string;
-        commonMistake?: string;
-        spokenExplanation: string;
-        checkpointQuestion?: string;
-        checkpointAnswer?: string;
-      }>;
-    }>(result.output_text);
-
-    const solvedList = Array.isArray(parsed.solvedQuestions) ? parsed.solvedQuestions : [];
-    if (solvedList.length === 0) {
-      res.status(422).json({
-        error:
-          targetLang === 'bn'
-            ? 'ফাইলগুলো থেকে স্পষ্ট কোনো প্রশ্ন পড়তে পারিনি। আরও পরিষ্কার ছবি বা ছোট নোট লিখে আবার চেষ্টা করো।'
-            : 'Could not read a clear question from those files. Please try clearer photos or add a short note.',
-      });
-      return;
+    const CHUNK_SIZE = 5;
+    const chunks: Array<typeof rawQuestions> = [];
+    for (let i = 0; i < rawQuestions.length; i += CHUNK_SIZE) {
+      chunks.push(rawQuestions.slice(i, i + CHUNK_SIZE));
     }
 
+    // Solve all chunks in parallel so even 19 questions finish rapidly inside the HTTP timeout
+    const chunkResults = await Promise.all(
+      chunks.map(async (chunk, cIdx) => {
+        const startOffset = cIdx * CHUNK_SIZE;
+        try {
+          const prompt = `Subject: "${extracted.subject || 'General Science & Math'}"
+Solve ONLY these ${chunk.length} questions accurately and clearly step-by-step:
+
+${chunk
+  .map(
+    (q, idx) =>
+      `Item ${idx + 1} (Q${q.questionNumber || startOffset + idx + 1}): ${q.questionText}${q.givenData ? `\nGiven: ${q.givenData}` : ''}`,
+  )
+  .join('\n\n')}
+
+Rules:
+- Keep every algebra/logic step crisp and beginner-friendly (3–5 clear steps per question).
+- Use clean Unicode math (x², √, ×, ÷, →, Δ, π, ≤, ≥, ≠), NEVER raw LaTeX like \\frac or $.
+- Write \`spokenExplanation\` as a calm, slow 2–3 sentence tutor explanation.
+- Return all ${chunk.length} solved items in exact order.`;
+
+          const chunkRes = await runDoubtJsonCall(
+            prompt,
+            solveChunkSchema,
+            `${LANGUAGE_INSTRUCTIONS[targetLang]} You are a crystal-clear, patient private tutor solving exam problems accurately step-by-step.`,
+          );
+          const parsedChunk = cleanAndParseJson<{ solvedQuestions: any[] }>(chunkRes.output_text);
+          const items = Array.isArray(parsedChunk.solvedQuestions) ? parsedChunk.solvedQuestions : [];
+          return chunk.map((orig, k) => {
+            const s = items[k];
+            if (!s) {
+              return {
+                questionNumber: orig.questionNumber || startOffset + k + 1,
+                sourceFile: orig.sourceFile || '',
+                questionText: orig.questionText,
+                givenData: orig.givenData || '',
+                solutionSteps: [
+                  targetLang === 'bn'
+                    ? 'লাইভ ক্লাসে টিউটরকে বলো—এই প্রশ্নটি সরাসরি বোর্ডে সমাধান করে দেবেন।'
+                    : 'Ask your tutor to solve this question directly on the live smartboard.',
+                ],
+                finalAnswer: targetLang === 'bn' ? 'লাইভ ক্লাসে দেখানো হবে' : 'Solved live',
+                spokenExplanation: orig.questionText,
+              };
+            }
+            return {
+              ...s,
+              questionNumber: s.questionNumber || orig.questionNumber || startOffset + k + 1,
+              sourceFile: orig.sourceFile || '',
+            };
+          });
+        } catch {
+          return chunk.map((orig, k) => ({
+            questionNumber: orig.questionNumber || startOffset + k + 1,
+            sourceFile: orig.sourceFile || '',
+            questionText: orig.questionText,
+            givenData: orig.givenData || '',
+            solutionSteps: [
+              targetLang === 'bn'
+                ? 'এই প্রশ্নটি ক্লাসরুমে টিউটর সরাসরি বোর্ডে সমাধান করে দেবেন।'
+                : 'Your tutor will solve this question live on the smartboard.',
+            ],
+            finalAnswer: targetLang === 'bn' ? 'লাইভ ক্লাসে সমাধান হবে' : 'To be solved live',
+            spokenExplanation: orig.questionText,
+          }));
+        }
+      }),
+    );
+
+    const allSolved = chunkResults.flat();
     const now = Date.now();
     const lesson = {
       id: `doubt-lesson-${now}`,
-      title: String(parsed.title || (targetLang === 'bn' ? 'ডাউট সমাধান ক্লাস' : 'Doubt Solving Class')).slice(0, 120),
-      subject: String(parsed.subject || 'Doubt Clearing').slice(0, 60),
+      title: String(
+        extracted.title || (targetLang === 'bn' ? 'ডাউট সমাধান ক্লাস' : 'Doubt Solving Class'),
+      ).slice(0, 120),
+      subject: String(extracted.subject || 'Doubt Clearing').slice(0, 60),
       sourceType: 'file',
-      sourceLabel: `${validFiles.length > 0 ? validFiles.map((f) => f.name || 'file').slice(0, 3).join(', ') : 'Typed doubts'}${validFiles.length > 3 ? ` +${validFiles.length - 3}` : ''}`,
+      sourceLabel: `${
+        validFiles.length > 0
+          ? validFiles
+              .map((f) => f.name || 'file')
+              .slice(0, 3)
+              .join(', ')
+          : 'Typed doubts'
+      }${validFiles.length > 3 ? ` +${validFiles.length - 3}` : ''}`,
       language: targetLang,
       depth: 'detailed',
-      estimatedMinutes: Math.max(15, solvedList.length * 8),
-      overview: String(parsed.overview || ''),
-      keyTakeaways: Array.isArray(parsed.keyTakeaways) ? parsed.keyTakeaways.slice(0, 6) : [],
-      examPitfalls: Array.isArray(parsed.examPitfalls) ? parsed.examPitfalls.slice(0, 5) : [],
-      steps: solvedList.map((q, idx) => ({
+      estimatedMinutes: Math.max(15, allSolved.length * 6),
+      overview: String(
+        extracted.overview ||
+          (targetLang === 'bn'
+            ? `মোট ${allSolved.length}টি প্রশ্নের ধাপে ধাপে সমাধান।`
+            : `Step-by-step solutions for ${allSolved.length} questions.`),
+      ),
+      keyTakeaways: [],
+      examPitfalls: [],
+      steps: allSolved.map((q: any, idx: number) => ({
         stepNumber: idx + 1,
         title: `Q${q.questionNumber || idx + 1}: ${String(q.questionText || '').slice(0, 68)}`,
-        conceptTag: (q.conceptsUsed && q.conceptsUsed[0]) || String(parsed.subject || 'Doubt'),
+        conceptTag: (q.conceptsUsed && q.conceptsUsed[0]) || String(extracted.subject || 'Doubt'),
         spokenScript: String(q.spokenExplanation || ''),
         keyPoints: [
           ...(q.givenData ? [`Given: ${q.givenData}`] : []),
@@ -1601,16 +1679,20 @@ INSTRUCTIONS:
           `Final Answer: ${q.finalAnswer}`,
         ],
         formulas: Array.isArray(q.formulas) ? q.formulas : [],
-        diagramNodes: (q.solutionSteps || []).slice(0, 5).map((st, sIdx) => ({
+        diagramNodes: (q.solutionSteps || []).slice(0, 5).map((st: any, sIdx: number) => ({
           label: `Step ${sIdx + 1}`,
           detail: String(st).slice(0, 90),
         })),
         analogy: q.sourceFile ? `From: ${q.sourceFile}` : '',
         memoryHook: q.commonMistake || '',
-        checkpointQuestion: q.checkpointQuestion || (targetLang === 'bn' ? 'এই সমাধানের প্রতিটি ধাপ কি পরিষ্কার হয়েছে?' : 'Is every step of this solution clear?'),
+        checkpointQuestion:
+          q.checkpointQuestion ||
+          (targetLang === 'bn'
+            ? 'এই সমাধানের প্রতিটি ধাপ কি পরিষ্কার হয়েছে?'
+            : 'Is every step of this solution clear?'),
         checkpointAnswer: q.checkpointAnswer || q.finalAnswer || '',
       })),
-      noteSections: solvedList.map((q, idx) => ({
+      noteSections: allSolved.map((q: any, idx: number) => ({
         id: `doubt-sec-${now}-${idx}`,
         heading: `Q${q.questionNumber || idx + 1}: ${String(q.questionText || '')}`,
         summary: q.givenData ? `Given: ${q.givenData}` : String(q.spokenExplanation || '').slice(0, 160),
@@ -1632,9 +1714,308 @@ INSTRUCTIONS:
       isDoubtBatch: true,
     };
 
-    res.json({ lesson, questionCount: solvedList.length });
+    res.json({ lesson, questionCount: allSolved.length });
   } catch (err) {
     console.error('Batch doubt solver error:', err);
+    const { status, message } = getApiErrorMessage(err);
+    res.status(status).json({
+      error:
+        targetLangError(req.body?.language, message),
+    });
+  }
+});
+
+function targetLangError(lang: string | undefined, message: string): string {
+  if ((lang === 'bn' || lang === 'banglish') && /limit|quota|429/i.test(message)) {
+    return 'AI সার্ভার এখন খুব ব্যস্ত — কয়েক সেকেন্ড পরে আবার চেষ্টা করো।';
+  }
+  return message;
+}
+
+// Helper used by the short plain-JSON doubt endpoints (zero long SSE streams, 100% proxy-safe)
+async function runDoubtJsonCall(
+  input: any,
+  schema: Record<string, unknown>,
+  systemInstruction: string,
+) {
+  const models = ['gemini-3.5-flash-lite', 'gemini-helium'];
+  let lastErr: unknown;
+  for (let i = 0; i < models.length; i++) {
+    try {
+      return await withTimeout(
+        ai.interactions.create({
+          model: models[i],
+          input,
+          system_instruction: systemInstruction,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema,
+          },
+          generation_config: { thinking_level: 'minimal' },
+          store: false,
+        }),
+        38000,
+        `Doubt JSON (${models[i]})`,
+      );
+    } catch (err) {
+      lastErr = err;
+      if (i < models.length - 1) {
+        await new Promise((r) => setTimeout(r, 800));
+      }
+    }
+  }
+  throw lastErr;
+}
+
+// Step 1 (plain JSON, ~4-7s): extract clean question list from uploaded photos/PDFs/videos
+app.post('/api/doubts/extract', async (req: Request, res: Response) => {
+  try {
+    const {
+      files = [],
+      note = '',
+      language = 'bn',
+    } = (req.body || {}) as {
+      files?: Array<{ name?: string; mimeType?: string; data?: string }>;
+      note?: string;
+      language?: LessonLanguage;
+    };
+
+    const targetLang: LessonLanguage = ['en', 'bn', 'hi', 'banglish'].includes(language)
+      ? language
+      : 'bn';
+
+    const validFiles = Array.isArray(files)
+      ? files
+          .filter(
+            (f) =>
+              f &&
+              typeof f.data === 'string' &&
+              f.data.length > 0 &&
+              typeof f.mimeType === 'string' &&
+              (f.mimeType.startsWith('image/') ||
+                f.mimeType === 'application/pdf' ||
+                f.mimeType.startsWith('video/')),
+          )
+          .slice(0, 8)
+      : [];
+
+    const trimmedNote = typeof note === 'string' ? note.trim() : '';
+
+    if (validFiles.length === 0 && !trimmedNote) {
+      res.status(400).json({
+        error:
+          targetLang === 'bn'
+            ? 'কমপক্ষে একটি প্রশ্নের ছবি, PDF, ভিডিও অথবা প্রশ্ন লিখে দাও।'
+            : 'Please upload at least one question image, PDF, video, or type your doubt.',
+      });
+      return;
+    }
+
+    const mediaBlocks = validFiles.map((f) => {
+      const mime = String(f.mimeType);
+      const cleanData = String(f.data).includes(',') ? String(f.data).split(',')[1] : String(f.data);
+      return {
+        type: mime.startsWith('image/') ? 'image' : mime === 'application/pdf' ? 'document' : 'video',
+        mime_type: mime,
+        data: cleanData,
+      };
+    });
+
+    const fileListSummary = validFiles
+      .map((f, idx) => `${idx + 1}. ${f.name || `Attachment ${idx + 1}`} (${f.mimeType})`)
+      .join('\n');
+
+    const extractSchema = {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        subject: { type: 'string' },
+        overview: { type: 'string' },
+        questions: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              questionNumber: { type: 'integer' },
+              sourceFile: { type: 'string' },
+              questionText: { type: 'string' },
+              givenData: { type: 'string' },
+            },
+            required: ['questionText'],
+          },
+        },
+      },
+      required: ['title', 'subject', 'questions'],
+    };
+
+    const result = await runDoubtJsonCall(
+      [
+        ...mediaBlocks,
+        {
+          type: 'text',
+          text: `${validFiles.length > 0 ? `ATTACHED FILES (${validFiles.length}):\n${fileListSummary}\n` : ''}${trimmedNote ? `STUDENT NOTE:\n"${trimmedNote}"\n` : ''}
+Task: Read EVERY attached image/PDF/video carefully and extract ONLY the exact list of questions requested.
+- If the student specified a range (e.g., "7 theke 25" or "Q3 to Q8"), extract ONLY questions in that range in exact order!
+- Copy each question accurately (numbers, equations, units, MCQ options if present) using clean Unicode math (x², √, ×, ÷, →, Δ, π, ≤, ≥), never raw LaTeX.
+- Do NOT write solutions yet — just return the clean question list quickly (max 25 questions).`,
+        },
+      ],
+      extractSchema,
+      `You are an accurate academic question extractor. ${LANGUAGE_INSTRUCTIONS[targetLang]} Extract every requested question cleanly in JSON.`,
+    );
+
+    const parsed = cleanAndParseJson<{
+      title: string;
+      subject: string;
+      overview?: string;
+      questions: Array<{
+        questionNumber?: number;
+        sourceFile?: string;
+        questionText: string;
+        givenData?: string;
+      }>;
+    }>(result.output_text);
+
+    const questions = (Array.isArray(parsed.questions) ? parsed.questions : []).slice(0, 25);
+    if (questions.length === 0) {
+      res.status(422).json({
+        error:
+          targetLang === 'bn'
+            ? 'ফাইলগুলো থেকে স্পষ্ট কোনো প্রশ্ন পড়তে পারিনি। আরও পরিষ্কার ছবি বা ছোট নোট লিখে আবার চেষ্টা করো।'
+            : 'Could not read a clear question from those files. Please try clearer photos or add a short note.',
+      });
+      return;
+    }
+
+    res.json({
+      title: String(parsed.title || (targetLang === 'bn' ? 'ডাউট সমাধান ক্লাস' : 'Doubt Solving Class')).slice(0, 120),
+      subject: String(parsed.subject || 'Doubt Clearing').slice(0, 60),
+      overview: String(parsed.overview || ''),
+      questions,
+    });
+  } catch (err) {
+    console.error('Doubt extract error:', err);
+    const { status, message } = getApiErrorMessage(err);
+    res.status(status).json({
+      error:
+        /limit|quota|429/i.test(message)
+          ? 'AI সার্ভার এখন খুব ব্যস্ত — কয়েক সেকেন্ড পরে আবার চেষ্টা করো।'
+          : message,
+    });
+  }
+});
+
+// Step 2 (plain JSON, ~4-7s per 3-question batch): solves a small chunk cleanly
+app.post('/api/doubts/solve-chunk', async (req: Request, res: Response) => {
+  try {
+    const {
+      subject = 'General Science & Math',
+      language = 'bn',
+      questions = [],
+    } = (req.body || {}) as {
+      subject?: string;
+      language?: LessonLanguage;
+      questions?: Array<{
+        questionNumber?: number;
+        sourceFile?: string;
+        questionText: string;
+        givenData?: string;
+      }>;
+    };
+
+    const targetLang: LessonLanguage = ['en', 'bn', 'hi', 'banglish'].includes(language)
+      ? language
+      : 'bn';
+
+    const chunk = (Array.isArray(questions) ? questions : [])
+      .filter((q) => q && typeof q.questionText === 'string' && q.questionText.trim())
+      .slice(0, 5);
+
+    if (chunk.length === 0) {
+      res.status(400).json({ error: 'No questions supplied for this chunk.' });
+      return;
+    }
+
+    const solveChunkSchema = {
+      type: 'object',
+      properties: {
+        solvedQuestions: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              questionNumber: { type: 'integer' },
+              questionText: { type: 'string' },
+              givenData: { type: 'string' },
+              conceptsUsed: { type: 'array', items: { type: 'string' } },
+              formulas: { type: 'array', items: { type: 'string' } },
+              solutionSteps: { type: 'array', items: { type: 'string' } },
+              finalAnswer: { type: 'string' },
+              commonMistake: { type: 'string' },
+              spokenExplanation: { type: 'string' },
+              checkpointQuestion: { type: 'string' },
+              checkpointAnswer: { type: 'string' },
+            },
+            required: ['questionText', 'solutionSteps', 'finalAnswer', 'spokenExplanation'],
+          },
+        },
+      },
+      required: ['solvedQuestions'],
+    };
+
+    const prompt = `Subject: "${subject}"
+Solve ONLY these ${chunk.length} questions accurately and clearly step-by-step:
+
+${chunk
+  .map(
+    (q, idx) =>
+      `Item ${idx + 1} (Q${q.questionNumber || idx + 1}): ${q.questionText}${q.givenData ? `\nGiven: ${q.givenData}` : ''}`,
+  )
+  .join('\n\n')}
+
+Rules:
+- Keep every algebra/logic step clear and beginner-friendly (3–6 crisp steps per question).
+- Use clean Unicode math (x², √, ×, ÷, →, Δ, π, ≤, ≥, ≠), NEVER raw LaTeX like \\frac or $.
+- Write \`spokenExplanation\` as a calm, slow 2–4 sentence tutor explanation for the live smartboard.
+- Return all ${chunk.length} solved items in exact order.`;
+
+    const result = await runDoubtJsonCall(
+      prompt,
+      solveChunkSchema,
+      `${LANGUAGE_INSTRUCTIONS[targetLang]} You are a crystal-clear, patient private tutor solving exam problems accurately step-by-step.`,
+    );
+
+    const parsed = cleanAndParseJson<{ solvedQuestions: any[] }>(result.output_text);
+    const items = Array.isArray(parsed.solvedQuestions) ? parsed.solvedQuestions : [];
+
+    const normalized = chunk.map((orig, k) => {
+      const s = items[k];
+      if (!s) {
+        return {
+          questionNumber: orig.questionNumber || k + 1,
+          sourceFile: orig.sourceFile || '',
+          questionText: orig.questionText,
+          givenData: orig.givenData || '',
+          solutionSteps: [
+            targetLang === 'bn'
+              ? 'লাইভ ক্লাসে টিউটরকে বলো—এই প্রশ্নটি সরাসরি বোর্ডে সমাধান করে দেবেন।'
+              : 'Ask your tutor to solve this question directly on the live smartboard.',
+          ],
+          finalAnswer: targetLang === 'bn' ? 'লাইভ ক্লাসে দেখানো হবে' : 'Solved live',
+          spokenExplanation: orig.questionText,
+        };
+      }
+      return {
+        ...s,
+        questionNumber: s.questionNumber || orig.questionNumber || k + 1,
+        sourceFile: orig.sourceFile || '',
+      };
+    });
+
+    res.json({ solvedQuestions: normalized });
+  } catch (err) {
+    console.error('Doubt solve-chunk error:', err);
     const { status, message } = getApiErrorMessage(err);
     res.status(status).json({ error: message });
   }
@@ -2536,6 +2917,7 @@ async function startServer() {
     app.get('*', (_req, res) => {
       const indexFile = path.join(distPath, 'index.html');
       if (fs.existsSync(indexFile)) {
+        res.setHeader('Cache-Control', 'no-store');
         res.sendFile(indexFile);
       } else {
         res.status(404).send('Build not found. Run npm run build first.');

@@ -7,7 +7,7 @@ import {
   type HandwritingProfile,
 } from '../types/handwriting';
 import type { LessonLanguage } from '../types/lesson';
-import { fileToBase64 } from '../utils/voice';
+import { compressImageIfNeeded } from '../utils/imageCompress';
 import HandwrittenText from './HandwrittenText';
 
 interface HandwritingModalProps {
@@ -41,19 +41,29 @@ export default function HandwritingModal({
     setAnalyzing(true);
     setError(null);
     try {
-      const imageBase64 = await fileToBase64(file);
-      const dataUrl = `data:${file.type};base64,${imageBase64}`;
+      const processed = await compressImageIfNeeded(file, 1200, 0.8);
+      const imageBase64 = processed.data;
+      const dataUrl = `data:${processed.mimeType};base64,${imageBase64}`;
       const res = await fetch('/api/handwriting/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           imageBase64,
-          mimeType: file.type,
+          mimeType: processed.mimeType,
           language,
         }),
       });
       const raw = await res.text();
-      const data = JSON.parse(raw) as { profile?: HandwritingProfile; error?: string };
+      let data: { profile?: HandwritingProfile; error?: string } = {};
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        throw new Error(
+          isBn
+            ? 'সার্ভার থেকে সঠিক উত্তর আসেনি। কয়েক সেকেন্ড পরে আবার চেষ্টা করো।'
+            : 'Unexpected response from server. Please try again.',
+        );
+      }
       if (!res.ok || !data.profile) {
         throw new Error(data.error || 'Could not analyze handwriting photo.');
       }

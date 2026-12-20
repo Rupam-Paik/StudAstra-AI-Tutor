@@ -23,7 +23,7 @@ import {
   floatTo16BitPCMBase64,
   Pcm24kPlayer,
 } from '../utils/liveAudio';
-import { fileToBase64 } from '../utils/voice';
+import { compressImageIfNeeded } from '../utils/imageCompress';
 import TeacherSmartboard, {
   type SmartboardItem,
   type SmartboardPage,
@@ -924,15 +924,15 @@ export default function LiveClassroom({
       return;
     }
     try {
-      const data = await fileToBase64(file);
+      const processed = await compressImageIfNeeded(file, 1400, 0.8);
       wsRef.current.send(
         JSON.stringify({
           type: 'image',
-          data,
-          mimeType: file.type,
+          data: processed.data,
+          mimeType: processed.mimeType,
           prompt: isBengali
-            ? 'আমি একটা প্রশ্ন বা ছবির ফটো দেখালাম। ভালো করে দেখে একজন আসল টিউটরের মতো মুখে বলে ধাপে ধাপে সমাধান করে দাও এবং দরকারি লাইন writeBoard দিয়ে বোর্ডে লেখো।'
-            : 'I just showed you a photo of a question. Look at it carefully, explain it step by step aloud, and write key steps with writeBoard.',
+            ? 'আমি একটা প্রশ্ন বা ছবির ফটো দেখালাম। ভালো করে দেখে একজন আসল টিউটরের মতো খুব আস্তে মুখে বলে ধাপে ধাপে সমাধান করে দাও এবং প্রতিটি ধাপ writeOnBoard দিয়ে বোর্ডে লেখো।'
+            : 'I just showed you a photo of a question. Look at it carefully, explain it slowly step by step aloud, and write every key step with writeOnBoard.',
         }),
       );
       setCaptions((prev) => [

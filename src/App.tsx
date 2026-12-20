@@ -651,7 +651,7 @@ export default function App() {
     <div className="min-h-screen flex flex-col bg-[#f7f8fa] dark:bg-[#0b1120] text-slate-900 dark:text-slate-100 overflow-x-hidden">
       {/* Strict 3-Zone Top Navigation Bar */}
       <header className="sticky top-0 z-30 h-16 bg-[#f7f8fa]/95 dark:bg-[#0b1120]/95 backdrop-blur border-b border-slate-200 dark:border-slate-800">
-        <div className="max-w-[1400px] h-full mx-auto px-4 sm:px-6 flex items-center justify-between gap-4 sm:gap-8">
+        <div className="max-w-[1400px] h-full mx-auto px-3 sm:px-6 flex items-center justify-between gap-3 sm:gap-6">
           {/* Zone 1: Single wordmark element */}
           <button
             type="button"
@@ -662,13 +662,13 @@ export default function App() {
               setTransientLesson(null);
               setActiveView('studio');
             }}
-            className="font-display text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 cursor-pointer"
+            className="font-display text-sm sm:text-base lg:text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 cursor-pointer"
           >
             StudAstra AI teacher
           </button>
 
-          {/* Zone 2: 5 concise single-line nav links */}
-          <nav className="hidden lg:flex items-center gap-7 text-sm font-medium">
+          {/* Zone 2: Concise single-line nav links */}
+          <nav className="hidden lg:flex items-center gap-5 xl:gap-7 text-sm font-medium">
             {navItems.map((item) => {
               const active = activeView === item.id;
               return (

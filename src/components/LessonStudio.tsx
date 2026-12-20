@@ -18,7 +18,7 @@ import type {
   SourceType,
   UploadedFilePayload,
 } from '../types/lesson';
-import { fileToBase64 } from '../utils/voice';
+import { compressImageIfNeeded } from '../utils/imageCompress';
 
 interface LessonStudioProps {
   defaultLanguage: LessonLanguage;
@@ -129,8 +129,8 @@ export default function LessonStudio({
       return;
     }
     try {
-      const base64 = await fileToBase64(file);
-      setFileData({ name: file.name, mimeType: file.type, data: base64 });
+      const processed = await compressImageIfNeeded(file, 1600, 0.84);
+      setFileData({ name: processed.name, mimeType: processed.mimeType, data: processed.data });
       if (!titleHint) {
         setTitleHint(file.name.replace(/\.[^.]+$/, ''));
       }
